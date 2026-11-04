@@ -99,6 +99,11 @@ Use this index for robotics foundation models, Vision-Language-Action models, Ph
   - Importance: high
   - Notes: Start here for using a world model as an offline DAgger data generator, especially the deviation/recovery construction, terminal-frame hallucination filtering, DMD comparison, and the boundary between synthetic data scaling and genuine physical understanding.
 
+- [[Robot/WAM/SuperMimic_论文阅读笔记|SuperMimic 论文阅读笔记]]
+  - Topic: SuperMimic, humanoid whole-body control, motion tracking, differentiable world model, BPTT, short-horizon actor-critic, SONIC comparison, PPO-WM, Unitree G1, and velocity goal encoder.
+  - Importance: high
+  - Notes: Start here for model-based RL on humanoid motion tracking, especially why first-order gradients through a learned simulator surrogate beat PPO, the role of the critic, and the caveats of the 1000x GPU-hour claim.
+
 ## Physical Intelligence PI Series
 
 - [[Pi_0机器人文章分析|pi0 机器人文章分析]]
