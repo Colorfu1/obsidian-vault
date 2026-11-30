@@ -4,7 +4,7 @@ type: paper_note
 topic: video_generation
 status: mature
 importance: high
-updated: 2026-09-01
+updated: 2026-11-30
 tags:
   - video-generation
   - video-foundation-model
@@ -19,401 +19,284 @@ tags:
 
 # Cosmos 3：面向 Physical AI 的全模态世界模型
 
-> 论文：**Cosmos 3: Omnimodal World Models for Physical AI**
->
-> 版本：arXiv:2606.02800v4，2026-06-23；PDF 首页日期为 2026-06-24。
->
-> 原始文件：`/home/mi/Downloads/cosmos3.pdf`
->
-> 阅读日期：2026-08-25
->
-> 补充材料：`/home/mi/Downloads/Cosmos3_补充笔记_Action_Flow_MoT.md`
->
-> 补充日期：2026-09-01
+> **论文**：Cosmos 3: Omnimodal World Models for Physical AI（NVIDIA 技术报告，arXiv 2026）· [Paper](https://arxiv.org/abs/2606.02800) · [Code](https://github.com/nvidia/cosmos) · [Models](https://huggingface.co/collections/nvidia/cosmos3)
+> **作者**：NVIDIA，贡献者名单见 App. G
+> **任务与设定**：用一个模型同时做多模态理解，以及图像、视频、音频和动作的生成；发布 Nano（16B）和 Super（64B）两个基座与三个后训练专家；本笔记依据 arXiv v4（2026-06-23），正文 80 页，含附录和参考文献共 139 页
+> **补充材料**：2026-09-01 合并的《Cosmos3 补充笔记：Action、Flow、MoT》，相关段落以“补充解释”标出，分布在 4.3、4.4、4.5 节
+> **阅读日期**：2026-11-30
 
 ## 精简版
 
 ### 一句话结论
 
-Cosmos 3 的核心不是把 VLM、视频生成器和机器人策略简单串联，而是用 **AR/扩散双子序列 + 双塔 Mixture-of-Transformers + 统一的时间/动作 token**，让同一骨干同时承担视觉语言理解、图像/视频/音频生成、动力学预测和 action 生成；实验支持“共享表示和 action mid-training 有迁移价值”，但尚未证明它是能做长时域规划或安全闭环控制的完整 world model。
+Cosmos 3 把一个视觉语言模型扩成“理解塔 + 生成塔”，让同一个模型兼任看图答题、生成图像视频与声音、预测和生成动作；多数基准达到开源最好，加入动作的中期训练让下游适配更快，但“统一胜过分开训练”本身没有被检验。
 
-### 核心方法
+这份报告由三条相对独立的主线组成：主线一是用一个模型同时做理解和生成；主线二是把动作当成一种模态，再后训练成机器人策略；主线三是靠数据和评测设计，把生成质量推到 Physical AI 场景。训练与服务基础设施是三条主线共用的工程投入，不单列为主线（见 4.9 节）。下面三节分别交代每条主线的来龙去脉。
 
-1. **统一 token 接口**：语言和 ViT 视觉 token 进入 autoregressive（AR）子序列；VAE 视觉、音频和 action token 进入 diffusion（DM）子序列。不同任务只改变哪些 token 是 clean condition、哪些 token 需要 denoise。
-2. **MoT 双塔**：Reasoner 与 Generator 使用独立的 LayerNorm、attention projection 和 MLP，但通过共享 attention 交互；DM 可以读取 AR 上下文，AR 不读取 DM，从而保留语言模型的因果性。
-3. **Physical AI action prior**：把车辆、相机、手部、单臂/双臂机器人等控制量转换为相对位姿、effector pose 和 grasp state，再用 domain-specific projection 接入共享 action latent space。
-4. **渐进式训练**：先用大规模 image/video/audio 训练生成先验，再加入 action、control transfer 和合成 Physical AI 数据，最后分别后训练为 T2I、I2V 和 DROID policy 专家。
+### 来龙去脉 · 主线一：一个模型同时做理解与生成
 
-![Figure 1: Cosmos 3 统一理解、生成、动力学和策略接口](Cosmos3技术报告-assets/figure-1-unified-backbone.png)
+**问题。** 机器人和自动驾驶这类 Physical AI 系统，要同时看懂场景、预测世界接下来怎样变化、决定怎样行动。现在这三种能力分别由视觉语言模型、视频生成模型和动作模型提供，系统要把几个模型拼在一起才能工作；作者认为这既浪费算力，也让模型之间无法共享对世界的理解。
 
-**读图：** 图 1 展示的是能力接口的统一，不是一个推理时必然经过的串行 pipeline。相同骨干可以按输入输出配置表现为 VLM、T2I、T2V、音视频生成器、forward/inverse dynamics 或 policy。
+**瓶颈。** 把理解和生成放进同一个网络并不容易：理解是逐词的因果预测，生成是对连续 token 的双向去噪，共用参数时生成训练可能破坏现成视觉语言模型的语言能力。已有的统一模型主要处理文本和图像，还没有处理视频、音频、动作这些采样率各不相同的时间序列。
 
-### 关键结果
+**洞察。** 不让两种任务争同一套参数：把视觉语言模型保留为理解塔，复制一座同构的生成塔，两座塔只在注意力里相遇，而且信息只从理解流向生成。这样生成能读到语言模型的知识，理解却不会被生成训练改写。
 
-- **论文事实（Table 12–14，p.57–59）**：Cosmos3-Super 在 PAIBench-G 上取得 T2V `80.0`、I2V `82.8`，在 Physics-IQ 上取得 I2V `43.8`、V2V `59.7`；Cosmos HUE 的 T2V/I2V 分数为 `89.3/89.6`。这些结果说明它在 Physical AI 视频评测上很强，但评测包含 prompt upsampling 和 VLM/human judge，不能单独证明架构因果。
-- **论文事实（Table 18、20，p.65、70）**：从 action mid-training checkpoint（MT-init）开始后训练，比仅从视觉生成预训练 checkpoint（PT-init）开始更容易适配动作域；例如 LIBERO-10 在 500 次迭代时 MT-init 成功率为 `24.6%`，PT-init 为 `0%`，2000 次时为 `97.4%` 对 `95.2%`。
-- **论文事实（Table 15，p.62）**：Cosmos3-Nano/Super 的语义音视频分数 SAV 为 `8.35/8.34`，但整体 AVQ 只有 `7.34/7.31`，低于主要闭源对手；差距主要来自低层音频 Production Quality，而不是声音事件与画面事件的对应关系。
-- **论文事实（Figure 28，p.71）**：跨域 action 共训有明显正迁移，也有干扰。例如 Camera Motion 的 FD PSNR 可由 `11.96` 提升到 `12.82`，WidowX-250 与 Google Robot 之间也有较大收益；但 Autonomous Vehicle、Franka 等部分组合出现负迁移。因此“更多 action 域一起训练必然更好”不成立。
+**做法。** 每个任务都写成“自回归前缀 + 扩散后缀”的一条序列：前缀放文本，由理解塔因果处理；后缀放视频、音频、动作 token，由生成塔双向去噪，并能注意前缀。后缀里哪些 token 是干净条件、哪些需要去噪，决定了这一次是文生图、图生视频、视频转换还是动作预测；不同模态按真实时间放到同一条位置编码轴上。训练先训理解塔，再冻结它训生成塔，并逐阶段加入动作和控制信号。
 
-### 主要限制
+**证据。** 最直接的检验是理解塔对生成塔的帮助：训练设置相同，只把理解塔从 Qwen3-VL-8B 换成经过 Physical AI 微调的 Cosmos 3 Reasoner，PAIBench 文生视频的领域分从 73.7 升到 75.7，画质分都是 73.0（Table 28）。用一个骨干处理四种空间控制时，Nano 和 Super 合起来看，在每项指标上都不弱于为每种控制单独加分支的前代 Cosmos-Transfer2.5（Table 16）。
 
-- Cosmos 3 没有 reward/value head、MPC、候选未来搜索或 test-time planning；policy 模式联合生成 action 和预期视频，但不等于能在 imagined rollout 中进行策略优化。
-- “统一模型”依赖大量阶段性数据和独立 post-training：Nano/Super 的基础生成模型与 T2I、I2V、DROID policy 专家并不是同一个无需适配即可全面最优的 checkpoint。
-- 主要结果混合了大规模数据、结构化 JSON caption、prompt upsampler、模型规模、后训练和 VLM/human judge；论文没有完整拆开这些因素的独立贡献。
-- action 主要是相对位姿 pseudo-action 和 grasp state，不是统一的低层 torque/controller 接口；跨 embodiment、长时域、接触力和安全约束仍缺乏充分验证。
+**边界。** 理解塔在生成预训练时被冻结，评测用的 Reasoner 也是单独训练的，所以“生成反过来帮助理解”在这个设计下没有发生，也没有被测过；理解侧在领域基准上的大幅领先，主要来自领域微调数据。报告也没有在同等算力下和分开训练的专用模型比较，它证明的是“一个模型能把这些都做到有竞争力”，而不是“统一优于分开”。
+
+### 来龙去脉 · 主线二：把动作当成一种模态
+
+**问题。** 要把生成式世界模型用到机器人上，模型必须理解动作：给定动作预测后果，看到变化反推动作，或者直接给出动作。
+
+**瓶颈。** 纯视频预训练只学到“通常会怎样动”，没见过同一个画面在不同动作下的不同结局；带动作的数据又分散在机器人关节、车辆轨迹、相机位姿、人手姿态等互不兼容的控制空间里，前作大多只在一种机体上训练，数据无法汇总。
+
+**洞察。** 绝大多数机体的动作都能写成同一种几何量：主视角和末端的相对位姿变化，加上抓取状态。用状态差分出来的“伪动作”代替各家控制器的原始指令，异构数据就能汇总；而在扩散序列里，正向动力学、逆向动力学和策略只是同一段视频-动作序列的三种加噪掩码。
+
+**做法。** 动作经各机体自己的线性投影进出共享骨干，在中期训练中与视频一起训练三种模式，数据共 61.3K 小时，其中第一人称人手占 67%。机器人策略再从中期训练 checkpoint 出发，在 DROID 数据上后训练：重新初始化动作的输入输出层，输出 15 Hz 的 32 步关节位置，同时预测未来视频。
+
+**证据。** 后训练配置相同、只换初始化时，从中期训练 checkpoint 出发的 DROID 策略在 RoboLab 仿真基准上用具体指令的成功率为 39.7%，从只做过视觉预训练的 checkpoint 出发为 30.2%，π0.5 为 28.1%（Table 19）。适配中期训练没见过的仿真环境 LIBERO 时，训练 500 步后前者成功率 24.6%，后者仍为 0（Table 20）。
+
+**边界。** 两种初始化不只差在动作数据：中期训练还加入了大量领域视频并多训了约 2.4T token，而且动作数据里本身就含有 DROID，所以 DROID 上的收益有一部分可能来自提前见过目标数据。报告称策略在真实世界众测榜 RoboArena 排名第一，但截图显示当时只有 20 次对比评测，分数标准差 122，比与第二名的分差还大（Fig. 26）。
+
+### 来龙去脉 · 主线三：面向 Physical AI 的生成数据与评测
+
+**问题。** 要把生成模型当成合成数据源或仿真器，它在机器人、驾驶、仓储这些场景里生成的画面既要符合物理，也要忠实于提示词。
+
+**瓶颈。** 网络数据中这些场景是长尾；自由文本 caption 准确但不完整，复杂场景里漏掉很多细节；网络视频的音轨常是旁白和背景音乐，并非画面中的事件发出的声音。评测上，自动指标随模型变强逐渐饱和，对物理错误也不敏感。
+
+**洞察。** 把 caption 做成固定字段的结构化 JSON，逼标注覆盖主体、关系、时序和镜头；用领域数据和合成数据补长尾；只保留与画面因果对应的声音；推理时再用一个改写器，把用户的短提示扩写成同样的 JSON 格式。评测上引入逐条是非题的人工评测 Cosmos HUE。
+
+**做法。** 生成塔先在 7.67 亿张图像和 3.48 亿段视频上预训练，再用更严格筛选的高质量数据、占视频 43.9% 的领域片段、五套仿真合成数据集和 1880 万段筛选过的音视频做中期训练，最后分别后训练成文生图和图生视频专家。
+
+**证据。** 在 Physical AI 视频基准 PAIBench-G 上，Cosmos3-Super 文生视频总分 80.0，略高于闭源的 Veo-3.1（79.1）；但在同一批提示词的人工评测 HUE 中，它得 89.3，低于 Veo-3.1 的 91.3（Table 12、Table 14）。在开源模型里，它在这两项上都排第一。
+
+**边界。** Cosmos 3 的评测提示词都先由 Claude Opus 改写成结构化格式，文生图排行榜的成绩还用了 GPT-5.5 改写加 Gemini 3.1 Pro 打分的多轮挑选，基线没有同等处理，提示词工程的贡献拆不开。合成数据的消融中，五套数据单独或合并加入，总分变化都在 ±0.12 以内，且没有报告方差（Table 26）。
+
+![Figure 5: Cosmos 3 MoT architecture](Cosmos3技术报告-assets/figure-5-mot-architecture.png)
+
+整体架构：理解塔处理自回归前缀，生成塔处理扩散后缀，两者只在共享注意力中相遇，读图说明见第 3 章。
 
 ### Takeaway
 
-> Cosmos 3 最值得保留的认知是：**全模态 world model 的可迁移性主要来自共享的时空表示、action 接口和跨域 curriculum；但“能生成未来”到“能可靠规划并控制未来”之间仍缺少 reward、闭环和不确定性接口。**
+> 判断一个“统一模型”时，先看注意力和梯度朝哪个方向流。Cosmos 3 冻结理解塔、只让生成读理解，所以理解能力不受生成训练影响，理解塔的输出还能在去噪步之间缓存；代价是“统一”只剩单向：理解帮助生成有小幅证据，生成反哺理解在这种设计下不会发生。
 
 ---
 
-## 完整版
+## 1. 背景与问题
 
-## Metadata
+Physical AI 指在真实物理世界中感知、推理并行动的智能体，例如家用机器人和自动驾驶汽车。直接在真实世界训练它们既慢又贵，还可能有危险，所以作者希望先在模拟出来的世界里大规模学习（§1）。这要求模型具备两类能力：一类是理解，即从片面的观测中推断场景的语义、空间关系和动态；另一类是生成，即预测世界接下来怎样变化，以及自己该怎样行动。
 
-- **Authors:** NVIDIA 及合作者（论文首页列出 NVIDIA，完整贡献者见 Appendix G）。
-- **Venue / year:** Technical report，arXiv 2026。
-- **Paper:** [Cosmos 3: Omnimodal World Models for Physical AI](https://arxiv.org/abs/2606.02800)
-- **Code:** [nvidia/cosmos](https://github.com/nvidia/cosmos)、[Cosmos-Framework](https://github.com/nvidia/cosmos-framework)
-- **Checkpoints / datasets:** [NVIDIA Cosmos 3 Hugging Face collection](https://huggingface.co/collections/nvidia/cosmos3)
-- **Task and setting:** 统一处理 language、image、video、audio、action，用于 multimodal understanding、image/video/audio generation、video transfer、forward/inverse dynamics 和 robot policy。
-- **Model variants:** Edge 4B（dense 2B）、Nano 16B（dense 8B）、Super 64B（dense 32B）；Nano/Super 在本文中发布，Edge 后续发布。
-- **Reading source:** `/home/mi/Downloads/cosmos3.pdf`
-- **Reading date:** 2026-08-25
+目前这两类能力由几类模型分别承担。视觉语言模型（vision-language model，VLM）输入图像或视频和文字，输出文字，负责识别、问答和推理。视频生成模型从文字或首帧生成一段视频；如果生成以动作为条件，它就成了正向动力学模型，也常被称为世界模型。动作模型分两种：视觉-语言-动作模型（vision-language-action model，VLA）由观测和指令直接输出动作，例如 [[Robot/VLA/PI/Pi_0.5综述|π0.5]]；世界-动作模型（world-action model，WAM）同时预测未来画面和动作，例如 [[Robot/WAM/DreamZero_Technical_Report|DreamZero]]。报告用一个例子说明现状：收拾餐桌的家用机器人，要用 VLM 找餐具并规划步骤，用 VLA 或 WAM 生成动作，再用世界模型模拟和评估后果，几个模型拼在一起才能工作（§1）。
 
-## One-sentence Verdict
+NVIDIA 此前的 Cosmos 系列正是这样分开的。Cosmos-Reason 是面向物理常识推理的 VLM，Cosmos-Predict2.5 是视频世界模型，Cosmos-Transfer2.5 根据深度图、边缘图等控制视频生成真实画面。Cosmos 3 要把它们合成一个模型，这些前代也是后文实验中的基线。
 
-> Cosmos 3 是一套以双塔 MoT、统一时间轴和 action token 为核心的全模态 Physical AI backbone；它用大规模数据和 modality-specific post-training 展示了从视频生成到机器人策略的迁移潜力，但当前证据更像“可适配的 omnimodal foundation model”，还不是完成了闭环规划、奖励建模和长期世界模拟的通用 agent 环境。
+后文反复用到三个背景概念。第一个是流匹配（flow matching），一种扩散模型的训练方式：把干净样本 $x_0$ 和高斯噪声 $\epsilon$ 沿直线插值成 $x_\sigma=\sigma\epsilon+(1-\sigma)x_0$，让网络预测从数据指向噪声的速度 $v^*=\epsilon-x_0$；生成时从纯噪声出发，沿预测的速度场反向积分若干步（§4.2）。这种直线插值的形式也叫整流流（rectified flow）。序列中已知的部分可以保持干净、不计损失，这就是后文“干净条件 token”和“加噪目标 token”的区别。第二个是无分类器引导（classifier-free guidance，CFG）：每个去噪步同时算一次有条件和一次无条件的预测，再按引导系数外推，代价是每步计算量翻倍。第三个是混合 Transformer（Mixture-of-Transformers，MoT）。它和混合专家（MoE）不同：MoT 没有学出来的路由器，而是按 token 所属的类型确定性地分配参数，每类 token 用自己的一套 LayerNorm、注意力投影和前馈网络，不同类型的 token 只在注意力里交互。
 
-## Key Figures
+动作相关的任务有三种形式，后文分别简称 FD、ID 和策略。正向动力学（forward dynamics，FD）给定当前画面和动作，预测之后的画面；逆向动力学（inverse dynamics，ID）给定一段画面变化，反推是什么动作造成的；策略（policy）只给当前画面和指令，输出动作，在 Cosmos 3 里还同时输出这些动作的预期视觉后果（§2.2.2）。
 
-![Figure 3: 不同 embodiment 的统一 action representation](Cosmos3技术报告-assets/figure-3-unified-action.png)
+报告训练了三个规模（§2.5，Table 2）。Cosmos3-Nano 从 Qwen3-VL-8B 出发，Cosmos3-Super 从 Qwen3-VL-32B 出发，Cosmos3-Edge 用 NVIDIA 从头训练的 2B 语言模型。每层都有理解和生成两套参数，总参数量是对应稠密模型的两倍，所以 Nano 是 16B，Super 是 64B，Edge 是 4B。本文发布了 Nano 和 Super，Edge 留待以后发布。
 
-**读图：** 论文把 action 拆成 ego pose、effector pose 和 grasp state。车辆/相机只需要 ego pose，手部和机器人再加入 effector 或 grasp 信息；不同 domain 的输入输出维度仍不同，但通过 domain-specific projection 映射到共享 transformer latent。它支持的是共享几何语义，不是抹平所有 embodiment 的控制器差异。
+这份报告可以拆成三条相对独立的主线，各自对应一类任务和指标。主线一检验“一个模型同时做理解和生成”：理解侧在 48 个基准上评测问答、定位和推理，生成侧评测文生图、文生视频、图生视频、音视频联合生成，以及控制视频条件下的视频转换。主线二检验“把动作当成一种模态”：FD 用生成画面的 PSNR 或相机轨迹误差衡量，ID 用位姿误差衡量，策略用任务成功率衡量。主线三检验“数据和评测设计能否把生成质量推到 Physical AI 场景”，主要指标是 VLM 判分和人工判分。各基准的细节放在第 5 章第一次用到它们的地方介绍。
 
-![Figure 4: Forward dynamics、inverse dynamics 与 policy 的 token 配置](Cosmos3技术报告-assets/figure-4-action-modes.png)
+## 2. 现有方法为什么不够
 
-**读图：** 同一段 video-action 数据通过 clean/noisy mask 被重写为三种训练任务：FD 用 clean action 预测 noisy future video，ID 用 clean video 预测 noisy action，policy 同时预测 noisy video 和 action。图只说明训练/生成方向，不证明 policy 推理时会使用视频未来做搜索或选择。
+### 2.1 主线一：拼接专用模型，或只统一了图文
 
-![Figure 5: Cosmos 3 的 Mixture-of-Transformers 架构](Cosmos3技术报告-assets/figure-5-mot-architecture.png)
+最直接的做法是为每种能力挑当前最强的专用模型：理解用 Qwen3-VL，视频生成用 Wan2.2 或闭源的 Veo-3.1，策略用 π0.5 或 DreamZero。每个模型都要从数据里单独学一遍世界知识，彼此不共享表示。以视频生成为例，[[Video/Wan2.1技术报告|Wan2.1]] 用一个冻结的 umT5 文本编码器读提示词，再经交叉注意力注入扩散 Transformer，生成模型能用到的“理解”只有这个文本编码器的输出。作者认为这种分离从根本上受限：理解需要推想世界未来怎样演化，生成又依赖对世界的紧凑结构化表示，两者本应互相支撑（§1）。
 
-**读图：** AR 子序列由 Reasoner tower 处理并保持 causal attention；DM 子序列由 Generator tower 处理，能够双向读取 AR 与 DM token。两条路径只在 shared multimodal attention 处交互，AR 永远不读取 DM，因此“统一”是有方向约束的共享，而不是把自回归语言建模和扩散建模完全混成一个无掩码序列。
+把两者放进同一个网络，难点在于训练目标完全不同。理解是逐词的因果预测，生成是对连续 token 的双向去噪；如果共用同一套参数，生成训练可能破坏现成 VLM 的语言能力。报告后来冻结理解塔、禁止生成 token 回流，明确的理由就是保住理解能力（§2.3.2、§4.2.1）。已有的统一模型沿这个方向做过不少尝试：Transfusion 用一个 Transformer 同时做文本的下一词预测和图像扩散，MoT 和 BAGEL 给不同模态分配各自的参数。但它们主要处理文本和图像，很少涉及物理世界的动态、动作条件生成和机体控制（§7.6）。
 
-![Figure 8: Generator 的 pre-training、mid-training 和 post-training curriculum](Cosmos3技术报告-assets/figure-8-generator-curriculum.png)
+视频、音频和动作同时出现，还带来一个位置编码问题。Qwen3-VL 使用三维多模态旋转位置编码（3D MRoPE），把每个注意力头的维度分成时间、高度、宽度三组，时间坐标只记录 token 的序号（§2.4）。可是 24 FPS 的视频、每秒 25 个 token 的音频和 15 Hz 的动作，同一个序号对应的物理时间完全不同，同时生成三者时就无法对齐。
 
-**读图：** action 和 video transfer 只在 mid-training 阶段加入；中间 checkpoint 再分别后训练为 T2I、I2V 和 DROID policy 专家。论文的“同一架构支持多任务”成立，但最终最强的 T2I、I2V、policy 结果来自不同的 post-trained checkpoint。
+这些都是接口问题，加数据或加算力解决不了。作者的出发点是：保留 VLM 不动，在旁边接一座生成塔，让信息只从理解流向生成，再把位置编码的时间轴换成真实时间。
 
-![Figure 28: action domain 之间的正迁移与干扰](Cosmos3技术报告-assets/figure-28-action-synergy.png)
+### 2.2 主线二：动作数据各说各话
 
-**读图：** 对角线是单域训练，非对角线是保持目标域暴露量不变的 50/50 共训。绿色代表正迁移、红色代表干扰；Camera Motion 和 WidowX 等弱域从其他 action 数据获益明显，但并非所有域组合都受益。这是比“全模态共享一定更好”更重要的证据边界。
+只用视频预训练，模型能学会“通常会怎样动”，却从没见过同一个初始画面在不同动作下的不同结局，学不到可控的干预（§3.2.3）。要学干预就需要带动作的数据，而这类数据分散在互不兼容的控制空间里：机器人是关节角或末端位姿，汽车是转向和轨迹，相机是位姿变换，人手是关键点；即使同一类机器人，不同控制器的增益和接口也不同（§2.1.3）。
 
-## Problem and Baseline
+所以前作大多只在一个领域、一种动作空间或一种机体上训练（§7.4）。π0.5 这样的 VLA 直接从观测和指令映射到动作，不预测后果；DreamZero 这样的 WAM 联合预测视频和动作，但针对固定机体训练；驾驶领域的 GAIA-1、机械臂操作领域的 Ctrl-World 等 FD 模型，也各自绑定一个领域。根因在于动作没有共同的表示，各领域的数据无法汇总，而单个机体的数据很少，例如 DROID 只有约 350 小时（§4.2.5）。第一人称人手视频虽然量大，却没有机器人动作标签。作者的出发点是：先找一种所有机体共有的动作表示，把数据汇总起来训练。
 
-### Problem
+### 2.3 主线三：长尾数据、残缺的 caption 和饱和的自动指标
 
-Physical AI agent 需要同时完成两类互相耦合的能力：
+生成质量的第一个瓶颈在数据分布。网络数据虽然多样，概念分布却是长尾的：机器人、自动驾驶、仓储这些 Physical AI 场景很少见，模型在这些场景中常常理解不了动态、物理交互和长时行为（§3.2.1）。第二个瓶颈在标注：作者在多轮迭代中发现，自由文本 caption 往往准确但不完整，复杂场景中会漏掉重要细节（§3.2.1）。音频也有类似问题：网络视频的旁白不是画面中的事件发出的，后期加的背景音乐会盖住真实的物理声音（§3.2.2）。
 
-1. **Understanding：** 从部分观测中推断语义、空间关系、时间事件、物理合理性和可能的 action。
-2. **Generation：** 预测未来视觉状态、声音、控制信号以及 action 对环境造成的变化。
+评测同样有瓶颈。自动指标可以规模化、可复现，但模型越强区分度越低，对时序和物理错误尤其迟钝。报告给出一个对照：在同一批提示词上，各视频生成模型的人工评分相差约 10 分，可比的自动指标只差约 4 分（§6.2.2）。作者的出发点是把数据和评测本身当成需要设计的对象。
 
-传统系统通常把这些能力拆成多个模型：
+## 3. 核心洞察与整体思路
 
-```text
-VLM                     → 识别、问答、空间/任务推理
-Video / FD model        → 生成或预测未来视觉状态
-VLA / WAM               → 生成机器人动作
-Audio-visual generator  → 生成与视频对应的声音
-```
+三条主线各有一个洞察，分别针对第 2 章的三个根因。
 
-作者认为这种拆分会导致接口重复、表示不共享和计算浪费。Cosmos 3 的目标是让同一个 backbone 按输入输出配置承担上述角色。
+主线一的洞察是单向耦合。不让理解和生成争同一套参数：把训练好的 VLM 当作理解塔，复制一份同构参数作为生成塔，两座塔只在每层的注意力里相遇，而且生成 token 能看到理解 token，理解 token 看不到生成 token。这样，理解塔的计算与原 VLM 完全相同，语言能力原样保留；生成塔在每一层都能读到 VLM 的中间表示，而不只是一个文本编码器的输出。在此基础上，所有任务都写成同一种序列，区别只在哪些 token 干净、哪些加噪；不同模态的 token 按真实时间安排时间坐标。
 
-### Why it matters
+主线二的洞察是动作即几何。绝大多数机体的动作都可以写成主视角和末端执行器的相对位姿变化，加上抓取状态。用相邻状态的差分作为伪动作（pseudo-action），就绕开了各家控制器的细节，异构数据可以汇总。又因为在扩散序列里哪些 token 加噪可以任意指定，FD、ID 和策略只是同一段视频-动作序列的三种掩码，一个模型可以同时学三者。
 
-- 真实世界数据采集慢、贵且有安全风险；Physical AI 需要可扩展的 synthetic data 和 simulation backbone。
-- 纯视频生成器只学习“可能发生什么”，没有明确 action interface；纯 VLM/VLA 又缺少高容量的时空生成先验。
-- 如果理解、世界模拟和 action 生成共享一套表示，模型可以先进行大规模通用预训练，再以较短的 post-training 适配特定任务或 embodiment。
+主线三的洞察是把文本条件当成场景程序。caption 改成固定字段的结构化 JSON，迫使标注覆盖主体、关系、时序和镜头；推理时再用一个改写器把用户的短提示扩写成同样的格式，让训练和推理的条件分布一致。长尾场景用领域数据和仿真合成数据补，声音只保留与画面因果对应的部分。
 
-### Baseline pipeline
+相对各类基线，Cosmos 3 的改动可以说得很具体。与 Wan 这类标准视频扩散模型相比，它用一整座逐层提供表示的 VLM 塔，替换了冻结的文本编码器加交叉注意力；与 BAGEL 这类图文统一模型相比，它增加了音频和动作两种模态，并把位置编码的时间轴换成物理时间；与 DreamZero 这类 WAM 相比，它在针对单一机体后训练之前，先做了跨机体的动作中期训练。
 
-Cosmos 3 所对照的隐含 baseline 是多个专用模型的组合，而不是某一个单模型：
+下图是整体架构。读图时关注两点：每层内两座塔各自做 LayerNorm 和 MLP，只在中间的共享注意力处交互；右侧注意力掩码的右上角是空的，表示理解 token 不看生成 token。
+
+![Figure 5: Cosmos 3 MoT architecture](Cosmos3技术报告-assets/figure-5-mot-architecture.png)
+
+**读图：** 左侧，自回归（AR）子序列由文本 token 和可选的 ViT 视觉 token 组成，以 `<EOS>` 和表示开始生成的 `<BOG>` 两个特殊 token 结尾，进入理解塔（Reasoner）；扩散（DM）子序列由 VAE 视觉 token、音频 token 和动作 token 组成，进入生成塔（Generator），两座塔各重复 $L$ 层。右侧掩码中，$Q_{AR}$ 只对 $K_{AR}$ 做因果注意力，$Q_{DM}$ 对全部 key 做双向注意力。图中把 DM token 都画成加噪的，实际任务中干净的条件 token 排在加噪目标之前（4.2 节）。这是结构示意图，不能说明设计有效。
+
+第 4 章按这三个洞察展开。4.1 到 4.4 节属于主线一：双塔怎样耦合，任务怎样写成序列，时间怎样对齐，按什么顺序训练。4.5 和 4.6 节属于主线二：动作怎样表示和训练，以及怎样后训练成机器人策略。4.7 和 4.8 节属于主线三：数据怎样构造，推理时提示词怎样处理。4.9 节概括支撑这一切的工程基础设施，4.10 节汇总训练和推理流程。
+
+## 4. 方法：每一步为什么这样设计
+
+### 4.1 双塔与单向注意力：生成读得到理解，理解不受生成干扰
+
+第 3 章的第一个洞察，落实为每个解码层的具体结构。每层有两套完整参数，包括 LayerNorm、注意力的 Q/K/V 投影和前馈网络，两套都从同一个预训练 VLM 初始化（§2.3.1）。AR 子序列的 token 走理解塔，DM 子序列的 token 走生成塔；两组 token 在注意力处汇合，但看得见的范围不同：
 
 $$
-\text{VLM} + \text{Video Generator / Forward Dynamics} + \text{VLA / WAM} + \text{Audio Generator}.
+O_{AR}=\operatorname{Attn}_{causal}(Q_{AR},K_{AR},V_{AR}),\qquad
+O_{DM}=\operatorname{Attn}_{full}\big(Q_{DM},[K_{AR};K_{DM}],[V_{AR};V_{DM}]\big)
 $$
 
-对于 action 任务，常见的专用路线要么直接学习 $o_t,c\rightarrow a_{t:t+H}$，要么先预测未来 observation，再由 inverse dynamics 恢复 action；Cosmos 3 把 FD、ID 和 policy 都写成同一套 clean/noisy multimodal token 配置。
+$Q$、$K$、$V$ 是注意力的 query、key 和 value，下标表示所属的塔，$[\cdot;\cdot]$ 表示沿序列维拼接（Eq. 7、8）。第一式说明理解 token 只对之前的理解 token 做因果注意力，和原 VLM 完全一样；第二式说明生成 token 对所有 token 做双向注意力，既能读提示词，也能读其他条件和待去噪 token，从而保持时空一致。
 
-### Exact delta
+理解能力能保住，有两个原因。单向注意力保证前向计算中，理解 token 的输出与生成 token 无关；冻结则保证生成训练的梯度虽然会流过理解塔提供的 $K_{AR}$、$V_{AR}$，却不会更新理解塔的参数（§4.2.1，见 4.4 节）。反过来，生成塔在每一层都能读到 VLM 对提示词的中间表示。
 
-Cosmos 3 的真正改动可以拆成四层：
+单向注意力还带来一个推理上的便利：理解塔的输出不随去噪步变化，只取决于条件输入，所以推理时只需在开始时算一次并缓存，之后每个去噪步复用（§5.3.1）。代价有两项。第一，参数量翻倍，16B 的 Nano 中每个 token 只经过一座 8B 塔。第二，同一次前向里有因果和双向两种掩码，通用的掩码注意力算子效率很低，作者专门写了双路扁平注意力，把两种注意力拆成两次变长注意力调用，训练吞吐比基于 FlexAttention 的实现高 22%（§5.2.2）。此外，理解塔在生成任务中起多大作用，报告没有说清：§2.2.2 给出的生成模式排布里，AR 前缀只有文本 token，条件图像以 VAE token 的形式进入生成塔；但 §5.3.1 讲缓存时又说，理解塔的输入“在适用时”包括条件图像或视频。若按前者，理解塔在生成时只起文本编码器的作用。
 
-1. **架构层：** 用 AR/DM packed sequence 和双塔 MoT，把理解与生成放进同一 transformer block。
-2. **表示层：** 用独立 ViT、video VAE、audio VAE 和 action projection 将异质模态接入共享 latent；用 absolute temporal modulation 对齐不同 FPS。
-3. **数据层：** 用 structured JSON caption、合成 Physical AI 数据、action/transfer curriculum 和高质量过滤扩大监督覆盖。
-4. **适配层：** 从 mid-trained Nano/Super checkpoint 分别后训练 T2I、I2V、forward/inverse dynamics 和 DROID policy，而无需修改主架构。
+| 规模 | 总参数 | 每座塔（稠密） | 层数 | 隐藏维 | 初始化 |
+|---|---:|---:|---:|---:|---|
+| Cosmos3-Edge | 4B | 2B | 28 | 2048 | NVIDIA 自训语言模型，尚未发布 |
+| Cosmos3-Nano | 16B | 8B | 36 | 4096 | Qwen3-VL-8B |
+| Cosmos3-Super | 64B | 32B | 64 | 5120 | Qwen3-VL-32B |
 
-## Method
+（Table 2、§2.5）
 
-### Global data flow
+双塔解决了两种训练目标共存的问题。下一个问题是，这么多任务怎样共用一个模型，而不是各配一个输出头。
 
-1. 语言经过 tokenizer；用于理解的图像/视频经过 ViT；用于生成的图像/视频经过 VAE；音频经过 audio VAE；action 经过 domain-specific input projection。
-2. 所有 token 被打包为 `[AR subsequence | diffusion subsequence]`。
-3. AR 包含语言和 ViT visual token，使用 next-token prediction；DM 包含 VAE visual、audio、action token，使用 flow-matching denoising。
-4. 每层有独立的 Reasoner/Generator 参数，但两者在 joint attention 中交互。
-5. 推理时，语言按自回归方式生成；非文本模态按 flow/diffusion steps 迭代去噪。
+### 4.2 统一 token 排布：用“哪些 token 是干净的”定义任务
 
-### Encoders
-
-#### Image and video
-
-- **Understanding encoder：** ViT，patch size 为 `16×16`，之后用两层 MLP 合并 `2×2` token；使用 DeepStack 和 interleaved video timestamps。
-- **Generation encoder：** 采用 Wan2.2-TI2V-5B 的 video VAE；时间压缩 `4×`，空间压缩 `32×32`（先 `16×16`，再 `2×2` patch merge）。VAE 在 Generator 训练中冻结。
-- **ViT 的训练范围：** Reasoner 阶段与 backbone 联合训练；Generator 阶段保留 Reasoner tower，主要更新生成专用参数。
-
-#### Audio
-
-原始 stereo audio 以 48 kHz 采样，audio VAE hop size 为 1920 samples，因此约得到 `25 tokens/s`。audio VAE 冻结，输出再由 linear projection 投影到 transformer hidden dimension。
-
-#### Action
-
-论文把 action 定义为导致世界状态变化的 causal variable。对连续 pose，使用相邻 SE(3) 状态的相对变换：
+Cosmos 3 不为每个任务设计专门结构，而是用同一套排布规则把任务写成序列：AR token 在前，DM token 在后；DM 子序列内，每种模态的干净条件 token 排在加噪目标之前；条件和目标内部都按视觉、音频、动作的顺序排列（§2.2.1）。记干净的视觉、音频、动作 token 为 $v$、$s$、$a$，加噪的为 $\tilde v$、$\tilde s$、$\tilde a$，AR 前缀为 $S_{AR}=[l_1,\dots,l_n,\langle EOS\rangle,\langle BOG\rangle]$，几种生成模式就是（§2.2.2）：
 
 $$
-\Delta T_t = T_{t-1}^{-1}T_t.
-$$
-
-旋转部分采用 6D over-parameterized representation，最后用 SVD 投影回 $SO(3)$。这里的 6D 不是说旋转有 6 个自由度：旋转流形仍满足 $\dim SO(3)=3$，只是把旋转矩阵的前两列拼成
-
-$$
-x_{6D}=[r_1,r_2]\in\mathbb{R}^6,
-$$
-
-再由 $r_3=r_1\times r_2$ 恢复第三列，并投影回合法的 $SO(3)$。这种冗余表示用更高维的连续欧氏坐标换取对 Euler angle / axis-angle 全局不连续、奇异点和角度边界的规避；例如物理上相近的 $179^\circ$ 与 $-179^\circ$，直接相减会得到 $358^\circ$ 的错误距离。
-
-Grasp state 不做时间差分，而是直接表示时刻 $t$ 的操作状态。一个 pose component 因而包含 $3$D translation 和 $6$D rotation，共 $9$D。
-
-不同 embodiment 的 action 由三个可能组件构成：
-
-- **Ego pose：** 主观察 frame 的运动，例如车辆位姿、相机位姿或 head-camera pose。
-- **Effector pose：** 手腕、末端执行器等 effectors 的相对位姿。
-- **Grasp state：** 手指位置或 gripper open/close 状态。
-
-论文中的示例维度如下；它们体现的是统一的几何语义模板，而不是统一的底层控制器：
-
-| Embodiment | Action components | 原始维度 |
-|---|---|---:|
-| Vehicle / camera | ego pose | 9D |
-| Single-arm | ego pose + effector pose + grasp | 10D |
-| Dual-arm | ego pose + 两个 effector pose + 两个 grasp | 20D |
-| Humanoid | ego pose + 两个 effector pose + 两个 grasp | 29D |
-| Egocentric human | ego pose + effector / hand pose + 手指状态 | 57D |
-
-车辆、相机、egocentric hand、single-arm、dual-arm、humanoid 的原始维度不同，因此使用 domain-specific projection：
-
-$$
-z=W_{in}^{(k)}x+b_{in}^{(k)},
-\qquad
-\hat{x}=W_{out}^{(k)}z+b_{out}^{(k)}.
-$$
-
-其中共享的是 backbone 中的 action semantic latent，不是输入输出层本身。因此“统一 action”更准确地说是统一成“谁动了、平移多少、旋转多少、抓取状态是什么”的接口；不同 embodiment 仍保留各自的 action coordinate space 和 adapter。
-
-### Token arrangement and generation modes
-
-#### AR / DM 两个子序列
-
-AR 子序列排列为语言 token、可选的 ViT visual token、`<EOS>` 和 `<BOG>`；DM 子序列排列为 clean conditioning token 后接 noisy target token，模态顺序大致为 vision、audio、action。
-
-主要模式为：
-
-$$
-S_{T2I}=[S_{AR},\tilde v_1],
+S_{T2I}=[S_{AR},\tilde v_1],\qquad
+S_{T2V+Audio}=[S_{AR},\tilde v_{1:N},\tilde s]
 $$
 
 $$
-S_{T2V+Audio}=[S_{AR},\tilde v_{1:N},\tilde s],
+S_{V2V}=[S_{AR},v_{1:P},\tilde v_{P+1:N}],\qquad
+S_{Transfer}=[S_{AR},v^{ctrl}_{1:N},\tilde v_{1:N}]
 $$
 
-$$
-S_{V2V}=[S_{AR},v_{1:P},\tilde v_{P+1:N}].
-$$
+干净条件是已知、未加噪、不作为流匹配目标的输入；加噪目标是需要预测速度、逐步去噪的对象。$P=1$ 时 V2V 退化为图生视频（I2V），$P>1$ 时是带干净历史的视频续写。视频转换（transfer）则不是“过去的 RGB 延续到未来的 RGB”，而是用同一时间段的控制视频生成 RGB 视频，属于控制信号到画面的翻译；控制视频可以是边缘、模糊、深度、分割，或驾驶场景地图的渲染。只输出文字时，序列只有 AR 部分，生成塔不参与，模型就是一个普通 VLM。动作的三种模式也用同样的方式定义，见 4.5 节。
 
-对应的 clean/noisy 配置可以明确写成：
+这样做的好处是，生成塔永远在解同一个问题：给定其余所有 token，把加噪的 token 去噪。新增任务只需要新增一种掩码配置的数据，不需要改结构；后训练出的文生图、图生视频和策略专家，结构与基座完全相同（Fig. 8）。代价是各任务没有专属容量，效果取决于数据配比，所以 4.4 节的中期训练配比成了关键设计。
 
-$$
-S_{T2V}=[S_{AR},\tilde v_{1:N}],
-\qquad
-S_{I2V}=[S_{AR},v_1,\tilde v_{2:N}],
-$$
+不同模态的 token 排进同一条序列后，还要回答它们在时间上怎样对齐。
 
-$$
-S_{V2V}=[S_{AR},v_{1:P},\tilde v_{P+1:N}],
-\qquad
-S_{Transfer}=[S_{AR},v^{ctrl}_{1:N},\tilde v^{RGB}_{1:N}].
-$$
+### 4.3 位置编码：把所有模态放到同一条物理时间轴上
 
-其中 clean condition 是已知、未加噪且不作为 flow target 的输入；noisy target 是需要预测 velocity / denoise direction 的对象。$P=1$ 时 V2V 退化为 I2V，$P>1$ 时是带有 clean history 的 V2V。Video transfer 则不是“过去 RGB 延续到未来 RGB”，而是用同时间段的 control video 生成 RGB video，属于 control/modality translation。
+2.1 节指出，3D MRoPE 的时间坐标只是 token 序号。Cosmos 3 保留 AR 部分的原有分配以兼容 Qwen3-VL：文本 token 的三个坐标取同一个递增值，退化为普通的一维旋转位置编码；ViT 视觉 token 同一帧共享时间坐标，高和宽按空间位置变化（§2.4.1）。DM 部分重新分配：视频 token 在时间、高、宽三个轴上都变化，图像当作单帧视频；音频和动作 token 只有时间坐标，高和宽取 0；每段视觉内容的坐标从 0 开始，表示片段内的绝对位置。
 
-#### Action modes
-
-对于相邻视频 token $v_{t-1},v_t$，action token $a_t$ 表示从前者到后者的 transition：
-
-- **Forward dynamics（FD）：** clean action $\rightarrow$ noisy future video；回答“给定干预，世界接下来怎样变化”。
-- **Inverse dynamics（ID）：** clean video transition $\rightarrow$ noisy action；回答“观察到这个变化，需要什么 action”。
-- **Policy：** noisy video + noisy action 一起预测；回答“生成一个 action 及其预期视觉后果”。
-
-Policy 可以写成 $(\tilde v,\tilde a)\rightarrow(v,a)$：视频和 action 都是 noisy target，在 DM 的 full attention 中共同去噪。三种模式共享 backbone 和 action representation，但 loss mask、clean/noisy 配置和评测目标不同。**分析推断：** 这种设计比单独挂一个 action head 更能提供视频—动作一致性监督，但仍然没有把生成的视觉未来交给一个显式 planner 进行候选比较；它不是 reward-based planning、MPC、candidate search 或 value-guided rollout。
-
-### Mixture-of-Transformers（MoT）
-
-这里的 MoT 不是传统的 Mixture-of-Experts：没有 learned router，也不是根据 token 内容动态选择若干专家，而是按 token 所属子序列进行确定性路由：AR token 进入 Reasoner，DM token 进入 Generator。
-
-每个 decoder layer 含两套 transformer 参数：
-
-- **Reasoner tower：** 处理 AR token，独立 LayerNorm、attention projection、MLP，使用 causal self-attention。
-- **Generator tower：** 处理 DM token，独立 LayerNorm、attention projection、MLP，使用 full attention。
-- **Shared attention：** 两个 tower 的 token 在 attention 层汇合；两套路径都从预训练 VLM 权重初始化。
-
-设 AR/DM 的 query、key、value 为 $Q_{AR},K_{AR},V_{AR}$ 和 $Q_{DM},K_{DM},V_{DM}$：
-
-$$
-O_{AR}=\operatorname{Attn}_{causal}(Q_{AR},K_{AR},V_{AR}),
-$$
-
-$$
-O_{DM}=\operatorname{Attn}_{full}\left(Q_{DM},[K_{AR};K_{DM}],[V_{AR};V_{DM}]\right).
-$$
-
-因此：
-
-1. DM 能读取 prompt、ViT visual context 和其他 diffusion token；
-2. AR 不读取 DM，保持预训练 VLM 的自回归因果性；
-3. Generator 继承 Reasoner 的语义/物理表示，但 DM 的 denoising 不会反过来改变当前 AR 生成结果。
-
-### Multimodal position embedding
-
-Cosmos 3 使用扩展的 3D MRoPE：
-
-- 语言 token 使用 $t=h=w$，兼容标准 1D RoPE。
-- ViT visual token 在同一帧共享 $t$，空间位置分别使用 $h,w$。
-- VAE video token 沿 $t,h,w$ 三个轴变化。
-- Audio 和 action 只有 temporal coordinate，$h=w=0$。
-- AR 与 DM 之间插入固定 temporal gap `15000`，用于避免 text→vision 的时间位置过近导致 over-saturation/checkerboard artifact。
-
-不同数据的 token rate 不同，因此用 FPS modulation 把 token index 对齐到真实时间。若 base temporal steps per second 是 $TPS_{base}$，当前模态是 $TPS$，则：
+关键改动是让时间坐标跟随物理时间（§2.4.2）。作者定义每秒的时间步数 TPS：视频为帧率除以 VAE 的时间压缩倍数 4，音频为 $48000/1920=25$，动作为采样频率。以最常见的 24 FPS 视频为基准，$TPS_{base}=24/4=6$，每前进一个 token，时间坐标增加
 
 $$
 \delta t=\frac{TPS_{base}}{TPS}.
 $$
 
-视频以 24 FPS 为 base，经过 4× temporal compression 后 $TPS_{base}=6$。音频约为 `25 TPS`，action 使用各自采样频率。
+按这个公式算，24 FPS 视频每个 latent 帧前进 1，30 FPS 前进 0.8，音频每个 token 前进 0.24，15 Hz 的动作每步前进 0.4，于是任何模态的一秒钟都占 6 个单位。
 
-**论文事实（Table 29，p.108）：** FPS Control 与 MRoPE 同时使用时，Composite 从无控制的 `8.51` 提升到 `9.81`，而平均视频质量维持在约 `12.8–13.0` 的窄区间。这个消融支持“物理时间轴本身有用”，而不仅是把 FPS 写进文字 prompt。
+这个设计有一组小规模消融支持（App. E.2）。作者在 256p 和 480p 上训练四个 Nano 变体各 13 万步，分别不加控制、只在 JSON caption 中写明帧率和时长、只做位置编码的帧率调制、两者都做；用视频质量分与运动保真度之积作为综合分。四者的综合分依次为 8.51、9.28、9.63、9.81，视频质量分始终在 12.84 到 13.03 之间（Table 29）。所以收益集中在运动的时间行为上，而且把物理时间写进位置编码比写进提示词更有效，两者可以叠加。这是单次运行、作者自定义的指标。
 
-**补充解释（论文观察与作者假设）：** 若最后一个 AR token 的时间坐标为 `100`，DM 首帧直接从 `101` 开始，那么 BOG 与首个视觉 latent 在位置编码中只相差一个单位，但语义上已经从 language/reasoning 切换到 continuous generation；论文将这种边界过近与首帧的 over-saturation、checkerboard artifact 联系起来，且在 Super 上更明显。加入 gap 后变为 `100→15100`，所有 DM 坐标整体平移 `15000`，因此 DM 内部的时间差保持不变：
+DM 坐标从哪里开始，还有一个实际问题。作者发现，如果 DM token 的时间坐标紧接着最后一个 AR token，生成视频的开头几帧会过饱和、出现棋盘格伪影，在 Super 上尤其明显；他们猜测原因是最后一个文本 token 与首帧视觉 token 的时间位置几乎相同（§2.4.1）。解决办法是在 AR 与 DM 之间插入一个固定的时间间隔，所有模型都取 15000。报告只给了现象和假设，没有给加间隔前后的定量对比。
+
+**补充解释（论文观察与作者假设）：** 若最后一个 AR token 的时间坐标为 `100`，DM 首帧直接从 `101` 开始，那么 `<BOG>` 与首个视觉 latent 在位置编码中只相差一个单位，但语义上已经从语言推理切换到连续生成；论文把这种边界过近与首帧的过饱和、棋盘格伪影联系起来，且在 Super 上更明显。加入间隔后变为 `100→15100`，所有 DM 坐标整体平移 `15000`，因此 DM 内部的时间差保持不变：
 
 $$
 (t_i+15000)-(t_j+15000)=t_i-t_j.
 $$
 
-所以 `15000` 是 MRoPE 的 positional boundary cue，不是 `15000` 帧、秒或物理时间，也不会切断 DM 对 AR 的 full attention。
+所以 `15000` 是 MRoPE 中的位置边界信号，不是 `15000` 帧、秒或物理时间，也不会切断 DM 对 AR 的全注意力。
 
-### Model variants
+结构和序列格式确定后，还要决定怎样训练。
 
-| Variant | MoT 参数量 | Dense transformer | Layers | Hidden | 初始化/备注 |
-|---|---:|---:|---:|---:|---|
-| Cosmos3-Edge | 4B | 2B | 28 | 2048 | 从头训练，类似 Qwen3-1.7B 设计 |
-| Cosmos3-Nano | 16B | 8B | 36 | 4096 | 基于 Qwen3-VL-8B |
-| Cosmos3-Super | 64B | 32B | 64 | 5120 | 基于 Qwen3-VL-32B |
+### 4.4 训练目标与课程：先训理解，再冻结理解训生成
 
-MoT 的两套 tower 使总参数量约为对应 dense transformer 的两倍。Nano 和 Super 的 Generation/Reasoner 模型被公开，Edge 在论文中还未发布。
+所有连续模态都用第 1 章介绍的整流流目标：对任意模态的目标 latent 构造 $x_\sigma=\sigma\epsilon+(1-\sigma)x_0$，同一个去噪网络 $v_\theta(x_\sigma,\sigma,c)$ 用掩码均方误差回归 $v^*=\epsilon-x_0$，干净条件 token 不计损失（§4.2）。噪声水平按模态独立采样：图像、音频、动作用 logit-normal 分布，视频用 mode sampling，作者称后者生成质量更好；再用 shift 参数把采样偏向高噪声，分辨率越高 shift 越大，预训练时 256p、480p、720p 分别取 1、3、5，中期训练提到 3、5、10。
 
-## Data and Training
+训练顺序本身就是设计，第一阶段只训理解塔（§4.1）。Nano 和 Super 从 Qwen3-VL 出发，在 2200 万条数据上继续预训练两轮，再用 220 万条 Physical AI 数据做监督微调（SFT）（Table 3）。数据由 Gemma-4-31B 按忠实性、完整性、正确性打 1 到 5 分过滤：预训练只删掉任一项得最低分的样本，保留 78%，因为阈值升高时定位、caption 和问答类数据会被不成比例地删掉；SFT 只保留三项都满分的 46%（§3.1.1）。SFT 数据中视频占一半，覆盖 2D 和 3D 定位、时序事件、物理合理性判断、提示词扩写，以及自动驾驶、机器人、手术、仓储等领域任务（§3.1.2）；训练时按 1:4 的预算混入预训练数据，防止通用能力退化（§4.1.2）。
 
-### Reasoner data
+第二阶段训生成塔，它用训练好的理解塔权重初始化（§4）。这一初始化是否优于随机初始化，报告没有对照。生成预训练只更新生成专用参数，理解塔保持冻结（§4.2.1）。
 
-Reasoner 总计约 `24.2M` samples：
+**补充解释：** 这说明统一架构不等于每个 batch 都联合更新两座塔。生成预训练时理解塔仍参与前向计算，为 DM token 提供条件，但参数被冻结；“被激活”不等于“被更新”。
 
-- **Pre-training：** `22.0M`，其中 image-text `18,814,952`、video-text `1,016,299`、text-only `2,170,762`。
-- **Supervised fine-tuning：** `2.2M`，其中 video-text 占比显著上升，用于 robotics、autonomous driving、smart infrastructure、spatial/temporal reasoning。
+生成预训练同时训练文生图、文生视频（可带音频）、图生视频和视频续写，四者只靠前置干净视觉帧的数量来区分（§4.2.1）。分辨率分 256p、480p、720p 三档，长短不一的样本拼进固定 74,000 token 的序列以免填充。Nano 在 1024 张 GB200 上训练了 31.05T token，Super 在 2048 张 GB200 上训练了 17.86T token。
 
-数据过滤包括：
+中期训练在预训练 checkpoint 上继续，有两个目的（§4.2.2）。一是领域专门化：换成更严格筛选的高质量图像和视频，并加入机器人、驾驶、人类活动、物理和仿真合成数据，详见 4.7 节。二是多模态整合：保持原有视觉生成模式，新增动作和视频转换两类监督。各数据流的配比如下（Table 6）：
 
-1. 用 joint media-text embedding + K-means 做 conversation-level semantic deduplication；相似度高于 `0.95` 的 near-duplicate 被移除，最终约移除 `4.23%`。
-2. 用 Gemma-4-31B-it 作为 AI judge，分别评估 Faithfulness、Completeness、Correctness。
-3. Pre-training 使用每一维最低阈值为 2 的过滤，保留约 `78%`；SFT 使用阈值 5，保留约 `46%`。**论文事实：** 更严格过滤会选择性删除 referring-expression grounding、captioning 和 VQA 数据，因此质量—覆盖率不是单调关系。
-
-SFT 覆盖 2D/3D grounding、视频事件定位、物理合理性、robot action CoT、AV decision CoT、3D vehicle grounding、warehouse spatial reasoning 和 surgery understanding。这里的“Reasoner”并不只是通用 VLM，而是经过大量领域任务监督的 Physical AI reasoning tower。
-
-### Generator data
-
-Generator 采用从通用到 Physical AI 的多阶段 curriculum：
-
-| 阶段 | 主要数据/模式 | 论文报告规模或比例 |
+| 数据流 | 模式 | 占比 |
 |---|---|---:|
-| Pre-training | T2I | 767M images |
-| Pre-training | T2V/I2V/V2V | 347.7M video clips |
-| Pre-training | T2(V+A)/I2(V+A) | 138.9M clips with usable audio |
-| Mid-training | image T2I | 10% |
-| Mid-training | video T2V/I2V/V2V | 32% |
-| Mid-training | video + audio | 8% |
-| Mid-training | action FD/ID/policy | 25% |
-| Mid-training | general transfer | 20% |
-| Mid-training | driving world-scenario-map transfer | 5% |
+| 图像 | 文生图 | 10% |
+| 视频 | 文生视频、图生视频、视频续写 | 32% |
+| 视频 + 音频 | 同上，联合生成音频 | 8% |
+| 动作 | FD、ID、策略 | 25% |
+| 通用视频转换 | 边缘、模糊、深度、分割控制 | 20% |
+| 驾驶视频转换 | 驾驶场景地图控制 | 5% |
 
-Action mid-training 的最终数据包含 `8.4M episodes / 61.3K hours`：
+总损失是各模态速度误差的加权和，动作损失乘以 10，作者解释是归一化动作向量的逐元素误差偏小（§4.2.2）。Nano 的中期训练用了 2.4T token，Super 用了 1.9T token。
 
-- Egocentric motion：`41.3K hours / 67.4%`；
-- Autonomous vehicle：`10.0K hours / 16.3%`；
-- Robotics：`5.4K hours / 8.7%`，包括 `516.7K episodes`；
-- Camera motion：`4.6K hours / 7.5%`。
+**补充解释：** 每个中期训练样本同时决定哪些模态的 token 出现、哪些是干净条件、哪些是加噪目标，以及哪些模态有直接的流匹配损失。例如 FD 只有视频损失，动作是干净条件；ID 只有动作损失，视频变化是条件；策略同时有视频和动作损失。某个模态没有直接损失，不代表相关参数没有梯度：FD 中的干净动作仍通过注意力影响视频预测，并经共享的生成塔获得间接梯度。
 
-机器人数据保留成功和失败 episode，action 采用 state-difference pseudo-action；多视角输入被拼接到 canvas，并把 camera layout 放入 metadata。idle step 不直接丢弃，而是记录 idle-step count，以便后续采样平衡。
+中期训练得到的 Cosmos3-Nano 和 Cosmos3-Super 就是发布的基座，再分别后训练成三个专家。下图给出整个课程，读图时关注两点：动作和视频转换都从中期训练才开始；三个专家来自不同的后训练，不是同一个 checkpoint。
 
-### Structured captions and synthetic data
+![Figure 8: Generator data curriculum](Cosmos3技术报告-assets/figure-8-generator-curriculum.png)
 
-Cosmos 3 使用结构化 JSON caption，而非只依赖自由文本 caption。字段覆盖：
+**读图：** 每行是一种训练模式，每列是一个阶段，格中数字是该阶段的样本数，灰格表示该模式未启用。预训练有 7.67 亿张图像、3.48 亿段视频和 1.39 亿段带音频的视频；中期训练的样本数比预训练少 5 到 50 倍，但新增了 800 万条动作样本和 400 万条视频转换样本；后训练只用 2 万到 800 万条样本。
 
-- subjects、attributes、background、lighting、aesthetics、cinematography；
-- video 的 temporal dynamics、object interaction、physical change、human motion、camera motion；
-- duration、FPS、spatial height/width、aspect ratio 等显式 media controls。
+两个生成专家的后训练很常规，这里只交代要点（§4.2.3、§4.2.4）。文生图专家做两段 SFT：先在高质量数据上训练 2 万步，再用 47 万对超高质量图文对精修 2 千步，只用 720p 以上的图像。图生视频专家在 480p、189 帧（24 FPS 下约 8 秒）上训练 1 万步，数据包括按主题重新平衡的预训练数据、由智能体检索出的模型薄弱样本、1000 段人工精选视频和约 2 万段合成视频，并混入 20% 的文生图 token 以保持语义对齐。
 
-作者报告，在自建 caption-quality benchmark 上，结构化 annotation 在保持较高 precision 的同时提高 assertion-level recall。这个设计很可能同时影响训练和评测，因为推理时也使用 Reasoner 或 Claude prompt upsampler 把短 prompt 改成结构化 JSON。
+这套课程有一个隐含假设：理解塔在生成训练中不需要更新。报告只在生成预训练处写明冻结理解塔，中期训练和后训练是否解冻没有交代；而第 5 章评测的理解能力来自单独训练的 Reasoner，与生成训练无关（§5.2.3）。这一假设的后果见第 6 章。
 
-为弥补 web-scale 数据中 Physical AI 长尾不足，作者释放五类 SDG 数据：
+### 4.5 动作：同一种几何表示，三种加噪掩码
 
-- SDG-PhyxSim：碰撞、刚体、关节物体、软体、流体和光学现象；
-- SDG-RobotSim：多种机器人 embodiment、manipulation 和 locomotion；
-- SDG-DriveSim：常规与 long-tail driving；
-- SDG-SynHuman：人体运动、相机运动和多人物交互；
-- SDG-Warehouse：人—叉车交互和仓储安全。
+主线二要解决 2.2 节的问题：各机体的动作空间互不兼容。Cosmos 3 先定义什么是动作：它是引起世界状态变化的因果变量；在相邻两个视频 token 之间，动作 token $a_t$ 表示从 $v_{t-1}$ 到 $v_t$ 的转移（§2.1.3）。
 
-**分析推断：** Cosmos 3 的“world knowledge”不仅来自网络视频；大量合成物理场景、结构化 caption、领域 action 数据和 VLM 评测样本共同塑造了它的能力。因此不能把最终收益全归因于 MoT。
-
-### Training stages
-
-#### Reasoner pre-training and SFT
-
-- Reasoner 使用 next-token prediction。
-- 预训练最多 `16k tokens`，单样本最多 `2048 image tokens`、`8192 video tokens`。
-- 预训练 2 epochs；采用 square-root normalized per-token loss weighting。
-- SFT 使用 importance-aware sampling，并以固定 `1:4` 比例混入高质量 pre-training 数据，降低领域 specialization 对通用能力的破坏。
-- Reasoner 训练完成后，其权重用于初始化 Generator，使语义、视觉和 Physical AI 知识迁移到生成塔。
-
-#### Generator pre-training
-
-Generator 统一使用 rectified flow matching。对任意目标 latent $x_0$ 和高斯噪声 $\epsilon$：
+动作最多由三部分组成（Fig. 3）。自身位姿（ego pose）是主观察坐标系的运动，例如车辆、相机或头戴相机的位姿；执行器位姿（effector pose）是手腕或机械臂末端法兰的运动；抓取状态（grasp state）是手指位置或夹爪开合程度。前两者用相邻两个 SE(3) 位姿的相对变换表示：
 
 $$
-x_\sigma=\sigma\epsilon+(1-\sigma)x_0,
-\qquad
-v^*=\epsilon-x_0.
+\Delta T_t=T_{t-1}^{-1}T_t
 $$
 
-模型 $v_\theta(x_\sigma,\sigma,c)$ 通过 masked MSE 预测 velocity；clean conditioning token 不计入 loss。不同模态独立采样 noise level：image/audio/action 使用 logit-normal，video 使用 mode sampling，并通过 rectified-flow shift 把采样分布偏向更高噪声。
+平移取 3 维，旋转取 6 维，合计 9 维。抓取状态不做时间差分，直接记录时刻 $t$ 的状态。各机体按自己具备的部件拼接动作向量：
 
-**补充解释（action 分支的坐标边界）：** 对 action 而言，更清晰的计算链是先在归一化的原生 action coordinate $x$ 中定义 flow，再把带噪 action 通过 domain-specific adapter 送入 MoT：
+| 机体 | 组成 | 维度 |
+|---|---|---:|
+| 自动驾驶汽车、相机运动 | 自身位姿 | 9 |
+| 单臂机器人 | 执行器位姿 + 夹爪开合 | 10 |
+| 双臂机器人 | 2 ×（执行器位姿 + 夹爪开合） | 20 |
+| 人形机器人 | 自身位姿 + 2 ×（执行器位姿 + 夹爪开合） | 29 |
+| 第一人称人手 | 自身位姿 + 2 ×（手腕位姿 + 五个指尖的三维位置） | 57 |
+
+（Fig. 3）
+
+**补充解释（6D 旋转）：** 这里的 6D 不是说旋转有 6 个自由度。旋转流形仍满足 $\dim SO(3)=3$，6D 只是把旋转矩阵的前两列拼成
+
+$$
+x_{6D}=[r_1,r_2]\in\mathbb{R}^6,
+$$
+
+再由 $r_3=r_1\times r_2$ 恢复第三列，并投影回合法的 $SO(3)$；论文说预测出的 6D 旋转用奇异值分解（SVD）转回 $3\times3$ 旋转矩阵（§2.1.3）。这种冗余表示用更高维的连续欧氏坐标，换取对欧拉角和轴角的全局不连续、奇异点和角度边界问题的规避。例如物理上相近的 $179^\circ$ 与 $-179^\circ$，直接相减会得到 $358^\circ$ 的错误距离。
+
+为什么用位姿差分，而不用原始控制指令？作者的理由是避开 PID 增益、底层驱动接口这类机体特有的控制器细节（§2.1.3）。这就是“伪动作”：它描述的是运动学结果，不是施加的力或指令。这个选择让异构数据可以汇总，也引入一个隐含假设：状态差分足以代表造成变化的动作，力、力矩、接触和控制器延迟都交给下游，后果见第 6 章。
+
+维度不同的动作向量，经各领域自己的线性投影进出共享骨干（Eq. 1、2）：
+
+$$
+z=W^{(k)}_{in}x+b^{(k)}_{in},\qquad
+\hat x=W^{(k)}_{out}z+b^{(k)}_{out}
+$$
+
+$x$ 是按维度归一化到约 $[-1,1]$ 的动作向量，$k$ 是领域编号，$z$ 是进入骨干的动作 token；投影层从随机初始化开始，与骨干一起训练。所以共享的是骨干中的动作语义空间，而不是输入输出层本身。统一的是“谁动了、平移多少、旋转多少、抓取状态如何”这一接口，各机体仍保留自己的坐标空间和适配层。
+
+**补充解释（动作分支的坐标边界）：** 更清晰的计算链是，先在归一化的原生动作坐标 $x$ 中定义流，再把带噪动作经领域投影送入 MoT：
 
 $$
 x_0\in\mathbb{R}^{D_k},\quad
@@ -433,235 +316,340 @@ $$
 L_{action}=\|\hat v-(\epsilon-x_0)\|^2.
 $$
 
-这里 $x_0,x_\sigma,\epsilon,v^*,\hat v$ 属于 action coordinate space，$z_\sigma,h$ 只是 Transformer hidden。若把可训练的 $W_{in}x$ 直接当作 flow target，target 会随 adapter 更新而漂移；因此不能把 learned hidden 与论文意义上的 normalized action vector loss 混为一谈。
-
-对于固定的 $(x_0,\epsilon)$，有
+这里 $x_0,x_\sigma,\epsilon,v^*,\hat v$ 属于动作坐标空间，$z_\sigma,h$ 只是 Transformer 的隐藏状态。若把可训练的 $W_{in}x$ 直接当作流的目标，目标会随适配层更新而漂移；因此不能把学出来的隐藏状态与论文意义上的归一化动作向量损失混为一谈。论文称动作损失放大 10 倍是为了补偿“归一化动作向量的逐元素误差”偏小（§4.2.2），与这一解释一致。对固定的 $(x_0,\epsilon)$，有
 
 $$
 \frac{dx_\sigma}{d\sigma}=\epsilon-x_0,
 $$
 
-所以单条 rectified-flow trajectory 的 target velocity 是常数。但模型看到的是 $x_\sigma,\sigma,c$，学习的是条件期望
+所以单条整流轨迹的目标速度是常数。但模型看到的是 $x_\sigma,\sigma,c$，学习的是条件期望
 
 $$
 v_\theta(x_\sigma,\sigma,c)\approx
 \mathbb{E}[\epsilon-x_0\mid x_\sigma,\sigma,c],
 $$
 
-因此单条 trajectory 的常数 target 不等于整个 learned velocity field 在所有位置都为常数。
+因此单条轨迹的常数目标，不等于整个学到的速度场处处为常数。
 
-视频预训练支持 256p、480p、720p：
+动作有了统一表示，三种动作任务就可以用 4.2 节的方式定义：在同一段视频-动作序列上，改变哪些 token 干净、哪些加噪。下图只画了相邻的两个时间步。
 
-- 256p/480p 最多 400 frames，720p 最多 300 frames；
-- FPS 范围 `10–30`；
-- 固定 `74,000-token` context，使用 sequence packing，避免不同长度样本 padding；
-- T2I/T2V/I2V/V2V 采样比例为 `20%/56%/16%/8%`；
-- Generator 预训练时只更新生成专用参数，Reasoner tower 保持冻结；
-- Cosmos3-Nano 训练了 `31.05T` tokens，Cosmos3-Super 训练了 `17.86T` tokens。
+![Figure 4: Forward dynamics, inverse dynamics and policy modes](Cosmos3技术报告-assets/figure-4-action-modes.png)
 
-这说明统一架构不等于每个 batch 都 joint update：Generator 预训练时 Reasoner 仍参与 forward，为 DM 提供 conditioning，但参数被冻结；“activated” 不等于 “updated”。
+**读图：** 实线框是干净 token，虚线框是加噪 token，$a_t$ 夹在 $v_{t-1}$ 和 $v_t$ 之间。FD 中动作干净、未来视频加噪，回答“给定这个干预，世界接下来怎样变化”；ID 中视频全部干净、动作加噪，回答“看到这个变化，是什么动作造成的”；策略中未来视频和动作都加噪，模型同时生成动作和它的预期视觉后果。这是结构示意图。
 
-#### Mid-training and post-training
+我的判断：策略模式让动作和预期画面在同一次去噪中互相约束，比单独挂一个动作头多了一层视频-动作一致性的监督。但生成出的未来画面并没有被用来比较候选动作、估计回报或做搜索，所以它不是基于奖励的规划、模型预测控制或价值引导的 rollout。
 
-Mid-training 保留原有视觉生成模式，同时加入：
+动作中期训练的数据共 840 万段、61.3K 小时，来自四类来源（Fig. 9、Table 4、§3.2.3）。第一人称人手动作 41.3K 小时，占 67.4%，来自一份自有的头戴相机双手操作数据，标注了头部相机位姿和每只手 21 个关键点的三维姿态。自动驾驶 10.0K 小时，占 16.3%，来自 NVIDIA 自有的路采数据，轨迹被转换到前视相机坐标系。机器人 5.4K 小时，占 8.7%，来自开源数据集；其中 AgiBot 一家就有 4.37K 小时，Franka 只有 442 小时，后者包含了 DROID；成功和失败的回合都保留，让模型也见到非预期的动作后果。相机运动 4.6K 小时，占 7.5%，是从预训练视频中用 ViPE 和 DepthAnything3 估计相机位姿得到的 190 万段视频。也就是说，“动作先验”的主体是人手和车辆，机器人数据不到一成，且以单一来源为主。
 
-1. **Action：** FD、ID、policy；
-2. **Video transfer：** edge、blur、depth、segmentation、world-scenario-map；
-3. **高质量/合成 Physical AI 视频：** 机器人、驾驶、人类活动、物理和仓储。
+### 4.6 后训练成 DROID 策略
 
-Action loss 乘以 `10×`，用于补偿 normalized action vector 的单元素 MSE 较小问题。
+中期训练后的模型能生成伪动作，但离可部署的机器人策略还差三步：动作要换成机器人真正执行的指令，要加入本体感知，推理要足够快（§4.2.5）。作者用 DROID 做试点。DROID 是一个真实世界机械臂数据集，用 7 自由度 Franka Panda 加 Robotiq 夹爪在多样环境中完成桌面操作，有 7.6 万条轨迹、350 小时、564 个场景。
 
-每个 mid-training sample 同时决定 modality token 是否出现、哪些 token 是 clean condition、哪些是 noisy target，以及哪些模态有 direct flow loss。例如 FD 只有 video loss、action 是 clean condition；ID 只有 action loss、video transition 是 condition；policy 同时有 video 和 action loss。某个模态没有 direct loss，并不意味着相关参数没有梯度：clean action 在 FD 中仍可通过 attention 影响 video prediction，并经共享 Generator 路径获得间接梯度。
+后训练从 Cosmos3-Nano 的中期 checkpoint 出发，重新初始化动作编码器、动作解码 MLP 和动作嵌入 token，动作相关参数用 5 倍学习率。输入是当前本体状态和三个视角的画面：360×640 的腕部画面放在上方，两个 180×320 的外部画面并排放在下方，拼成 540×640 的画布。输出是未来 32 步的绝对关节位置，频率 15 Hz，同时输出作为辅助目标的未来视频帧。提示词用 DROID 官方的短任务指令；训练前过滤空闲帧和失败示范，并做随机图像增强。
 
-之后从 mid-trained Nano/Super 分别 post-train：
+推理时只用 4 个去噪步、shift 为 5，CFG 系数为 3，并把有条件和无条件两次前向放到两张卡上并行，视频 latent 不解码。这些措施让策略服务能部署在 2 张 RTX Pro 6000 上，由 Franky 控制器以 15 Hz 执行预测的 32 个动作，每段约 2.1 秒。报告没有给出单次推理的延迟。
 
-- Cosmos3-Super-Text2Image：20k steps broad T2I + 2k steps ultra-high-quality refinement；
-- Cosmos3-Super-Image2Video：约 20k synthetic/high-quality clips，目标 480p、189 frames、约 8 秒；
-- Cosmos3-Nano-Policy-DROID：`58K` post-training samples，输入三视角图像 + proprioception，输出 32 个未来 absolute joint-position actions，15 Hz。
+这里有一个隐含假设需要说清。后训练换掉了动作的输入输出层，动作空间也从末端位姿差分变成了绝对关节位置，所以中期训练学到的东西只能经骨干迁移过来，而不是经动作接口。另一个代价是，策略模式每步仍要对未来视频 latent 去噪，视频预测始终在推理的关键路径上，只是最后不解码。
 
-这些专家保持与 base model 完全相同的架构；差异来自数据、loss mask、训练阶段和 sampling 配置。
+### 4.7 数据：结构化 caption、领域与合成数据、音频筛选
 
-## Infrastructure and Practical Cost
+主线三把数据当作需要设计的对象，针对 2.3 节的三个瓶颈各有一套做法。
 
-### Training scale
+图像和视频先经过收集、嵌入去重、分类过滤、标注和分片五步处理，从 78 亿张原始图像和 30 亿段原始视频中筛出 7.67 亿张图像和 3.477 亿段视频作为预训练数据（§3.2.1）。过滤会剔除分屏、旋转、静止画面这类严重瑕疵，字幕、运动模糊这类轻微瑕疵在预训练中保留。
 
-论文的系统部分说明，Cosmos 3 训练平台由 data、training、serving、benchmark 四个基础设施柱组成。数据侧使用 SILA 做多模态处理、embedding retrieval、deduplication、quality inspection 和 WebDataset shard；训练侧依赖 sequence packing、Ulysses/context parallel、selective activation checkpointing、torch compile 和 asynchronous checkpointing。
+针对 caption 不完整，所有阶段的数据都改用结构化 JSON 标注（§3.2.1、App. A）。字段覆盖主体、背景、光照、美学和镜头语言，视频还有动作、物体交互、物理变化和相机运动等时序字段。标注器是两个用 LoRA 微调的 Qwen3-VL-8B：图像标注把画面分成四个象限加中心区域分别描述，视频标注再加一遍专门描述时序变化。作者自建了一个 caption 质量基准，按原子断言计算准确率和召回率：准确率由 VLM 逐条核对 caption 中的断言是否有画面支持，召回率对照人工整理的断言清单计算。作者称结构化标注在保持高准确率的同时显著提高了召回率，但没有给出数字。
 
-**论文事实（Table 7、8，p.45–46）：**
+针对长尾，中期训练换了一套数据（§3.2.1）。图像中真实、合成、文字渲染的比例为 60%、36%、4%。视频中 46.0% 是按更严格条件从预训练池中筛出的高质量片段，43.9% 是机器人、自动驾驶、人类活动和第一人称人-物交互等领域片段，10.1% 是人体运动、高速复杂运动、精细操作等难例。此外还有五套用 Isaac Sim 和 Omniverse 渲染的合成数据集，全部随报告发布（App. C）：SDG-PhyxSim 覆盖刚体碰撞与流体等物理现象，SDG-RobotSim 覆盖多种机器人的操作与运动，SDG-DriveSim 覆盖驾驶长尾场景，SDG-SynHuman 覆盖数字人与相机运动，SDG-Warehouse 覆盖仓储安全事件。作者在视频嵌入空间中检查了这些合成数据，发现它们都远离预训练数据的分布，据此认为它们是补充而不是冗余（Table 25）。视频转换数据从预训练池选出 300 万段视频：边缘和模糊控制在训练时现算，深度和分割分别用 Video Depth Anything 和 SAMv2 预先计算，驾驶场景地图来自 MADS 数据集。
 
-- asynchronous checkpointing 使 Nano/Super 端到端训练时间分别减少约 `4%/9%`；
-- dense Nano 每 GPU 约 `520 TFLOPS / MFU 0.23`，Super 约 `673 TFLOPS / MFU 0.30`；
-- Nano 每 GPU-hour 处理约 `16.23M` video tokens，Super 约 `5.91M`。
+针对声音与画面的因果对应，中期训练的音频池从预训练的 1.389 亿段带音轨视频中筛出 1880 万段：1280 万段非语音，600 万段与可见人脸口型同步的语音（§3.2.2）。筛选原则是：只有与可见人脸同步的语音才保留；非语音样本中去掉画外人声；背景音乐压过目标声音时，去掉不来自画面乐器的背景音乐。实现上依次做人声分离、口型同步打分、语音和音乐占比估计，以及“音乐是否来自画面中的乐器”的判断；波形被修改过的样本会重新生成音频描述。
 
-PDF 中存在一个需要注意的配置边界：Section 4.2.1 说 Nano/Super 的预训练使用 `1024/2048` 张 GB200；Table 8 的 throughput caption 又写 Nano/Super 的测量 run 使用 `2048/4096` 张 GPU。它们可能是不同的训练/benchmark 配置，不能混写成一个总训练成本数字。
+这些设计带来一个新问题：训练时的文本条件全是结构化 JSON，用户却通常只写一句话。下一节的提示词改写就是为此设计的。
 
-### Serving
+### 4.8 推理接口：提示词改写与采样配置
 
-Generator 的 reference PyTorch、vLLM-Omni 和相关优化包括：
+推理时，一个改写器把用户请求扩写成训练时的 JSON 格式（§6.3.1）。改写器可以是 Claude Opus 4.6，也可以是 Cosmos 3 的理解塔；后者的 SFT 数据中有 10.7% 专门训练这一能力（Fig. 7）。改写器先描述场景布局和世界状态，再写事件的时间顺序，最后补充音频描述；JSON 中还显式写明时长、帧率、分辨率和宽高比。作者把它定位为生成前的推理步骤，用结构化字段暴露生成所需的潜变量（§6.3.2）。
 
-- Reasoner output cache：diffusion steps 中复用不随噪声变化的 AR conditioning；
-- Ulysses context parallel：把长视频 token 分到多 GPU；
-- CFG parallel：把 conditional/unconditional 两个 forward 并行执行；
-- Cache-DiT、HSDP、CPU offload、VAE patch parallel、FP8 quantization；
-- T2I/T2V 使用结构化 prompt upsampling，Reasoner 先生成 JSON，再交给 Generator。
+负向提示词按模型和模式分别调：在自然语言描述、关键词列表、指令式等候选模板中，按自动基准的分数挑出最好的一种（§6.3.1）。采样参数也在自动基准上调过：基座做音视频生成用 50 步、引导系数 6、shift 10；FD 和 ID 用引导系数 1；视频转换用文本和控制视频两个引导系数，分别为 3 和 1.5，每步要做三次前向（§6.2.4、Table 21）。
 
-基础 T2V/I2V Generator 常使用 50 diffusion steps；DROID policy 为了低延迟使用 4 steps、CFG guidance `3`、shift `5`，并跳过 video latent decoding。论文称该 policy 可以部署在 `2× NVIDIA RTX Pro 6000` 上，输出 32 steps 的 action，并由 Franky 控制器以 `15 Hz` 执行。
+我的判断：这两项都意味着评测结果依赖推理配置。负向提示词和采样参数是在自动基准上挑出来的，而第 5 章报告的正是这些基准；改写器则让 Cosmos 3 的输入比基线多了一道前沿大模型的扩写。5.5 节会回到这一点。
 
-**实践判断：** Cosmos3-Nano 虽然比 Super 小很多，但仍是 16B MoT；高分辨率长视频生成和 50-step denoising 不能视为普通单卡低延迟服务。低延迟结果主要来自专门的 policy post-training、少步采样、缓存和并行部署，不能直接外推到通用 Generator。
+### 4.9 工程支撑：让异构长度的多模态训练跑得动
 
-## Evidence Audit
+前面的设计都要在千卡规模上落地，报告用约 18 页写基础设施（§5）。这些工作属于常规的大规模训练工程，这里只保留与 Cosmos 3 的异构数据直接相关的部分。
 
-| Claim | Direct evidence | Controls / ablations | Assessment |
+训练侧的核心难点是样本长度差异巨大：一段 2 秒 720p 视频的 token 数超过几十条短文本的总和，视频样本的 token 数常比图像多 100 倍以上（§5.2.1）。按样本数组 batch 会产生大量填充，不同卡分到不同模态时负载严重不均，大规模下还会触发集合通信超时。作者的对策是按 token 预算打包序列，并让所有卡在同一步从同一个数据流取样，后者使端到端吞吐提高 54%。其余是常规的大规模训练优化，例如 4.1 节的双路扁平注意力（+22%）、上下文并行、选择性激活检查点、torch.compile 和异步检查点；稳态下 Nano 每卡 520 TFLOPS、MFU 0.23，Super 每卡 673 TFLOPS、MFU 0.30（Table 8）。数据侧，新平台 SILA 把所有样本及其标注存成一张列式表，作者称吞吐比上一代提高 10 倍（§5.1.1）。
+
+服务侧，除了 4.1 节的理解塔缓存，还有 CFG 并行、上下文并行、CUDA Graph 和 vLLM-Omni 集成（§5.3）。实测延迟说明生成并不便宜：Nano 生成一段 720p 视频，单张 H100 NVL 约需 290 到 300 秒，单张 B200 约 110 秒；Super 在单张 B200 上约需 400 秒，8 张 B200 约 60 秒（Fig. 16，图中未注明帧数和去噪步数）。720p 文生图在单张 B200 上约需 2 到 3 秒。
+
+报告没有直接给出总训练成本。按 Table 8 的逐卡吞吐粗算，Nano 每 GPU 小时约处理 2080 万图像和视频 token，31.05T token 的生成预训练约需 150 万 GB200 GPU 小时，在 1024 张卡上约 61 天；Super 每 GPU 小时约处理 760 万 token，17.86T token 约需 240 万 GPU 小时，在 2048 张卡上约 48 天。Table 8 的吞吐是在文生图加文生视频的配置下测的，真实的数据混合会不同，所以这只是量级估计。
+
+### 4.10 训练与推理流程汇总
+
+```text
+理解塔（Reasoner）训练
+  初始化：Qwen3-VL-8B / 32B（Edge 用自训语言模型）
+  继续预训练：2200 万条图文、视频文本和纯文本，2 轮，序列 ≤16k token
+  SFT：220 万条 Physical AI 数据（视频占一半），按 1:4 混入预训练数据
+
+生成塔（Generator）训练：用训练好的理解塔权重初始化
+  预训练：文生图 / 文生视频(+音频) / 图生视频 / 视频续写，理解塔冻结
+          Nano 31.05T token（1024 × GB200），Super 17.86T token（2048 × GB200）
+  中期训练：高质量与领域数据 + 合成数据 + 动作(FD/ID/策略) + 视频转换
+          Nano 2.4T token，Super 1.9T token → 发布的 Cosmos3-Nano / Cosmos3-Super
+  后训练：文生图专家（Super）、图生视频专家（Super）、DROID 策略（Nano）
+
+推理
+  理解：只有 AR 前缀，理解塔逐词生成文字，生成塔不参与
+  生成：改写器把提示词扩写成 JSON → 理解塔算一次前缀并缓存
+        → 生成塔从噪声去噪 50 步（带 CFG）→ VAE 解码
+  策略：指令进 AR 前缀，三视角画面和本体状态作条件 → 去噪 4 步（CFG 并行，2 张卡）
+        → 输出 32 步绝对关节位置，未来视频 latent 不解码
+```
+
+## 5. 实验：主张是否成立
+
+主线要成立，需要以下主张为真：
+
+- **C1（主线一·理解侧）：** 理解塔保住通用能力，并在 Physical AI 领域任务上领先。这是“统一不损失理解”的前提。
+- **C2（主线一·统一的收益）：** 理解塔的知识能传给生成塔，一个骨干可以同时接管多种条件。这是“为什么要统一”的直接证据。
+- **C3（主线二）：** 动作中期训练提供可复用的世界-动作先验，让下游动作任务适配得更快更好。
+- **C4（主线二）：** 由此后训练出的 DROID 策略达到当时最好的水平。
+- **C5（主线三）：** 数据与推理接口的设计，让生成质量在 Physical AI 场景中领先开源模型。
+
+阅读下面的结果前要知道两点。第一，每个模型只训练了一次，除 Cosmos HUE 外都没有报告置信区间或方差。第二，Cosmos 3 的生成评测都先用 Claude Opus 把提示词改写成结构化 JSON，基线则按各自文档推荐的设置运行（§6.2.1、§6.2.2）。
+
+### 5.1 C1：理解塔保住通用能力，并在 Physical AI 领域领先
+
+理解塔在 48 个基准上用 VLMEvalKit 评测，分为通用、机器人、智能基础设施和驾驶四组，分别有 19、17、9、3 个基准，按模型规模分块比较（§6.1）。下表转写自 Table 10，只列组平均：
+
+| 模型 | 通用 | 机器人 | 智能基础设施 | 驾驶 |
+|---|---:|---:|---:|---:|
+| Cosmos3-Super | 73.7 | 57.8 | 62.6 | 79.3 |
+| Qwen3-VL-32B（初始化来源） | 72.8 | 52.6 | 56.1 | 40.7 |
+| Cosmos-Reason2-32B | 70.0 | 55.0 | 48.5 | 72.2 |
+| Gemini 3.1 Pro（闭源） | 77.5 | 58.2 | 58.6 | 47.2 |
+| Cosmos3-Nano | 69.6 | 55.1 | 61.0 | 76.0 |
+| Qwen3-VL-8B（初始化来源） | 68.9 | 48.5 | 52.7 | 46.4 |
+| Cosmos-Reason2-8B | 66.3 | 51.3 | 55.6 | 68.3 |
+| Cosmos3-Edge | 59.7 | 48.3 | 47.9 | 59.4 |
+| Qwen3-VL-2B | 60.3 | 38.7 | 42.4 | 42.7 |
+
+通用能力上，Super 和 Nano 只比各自的初始化来源高 0.9 和 0.7 分，Edge 比同级的 Qwen3-VL-2B 低 0.6 分，三者都落后闭源的 Gemini 3.1 Pro。领域能力上差距很大，Super 在驾驶组领先 Qwen3-VL-32B 达 38.6 分。
+
+**这条结果为什么值得细看：** 领域领先的主要来源是领域 SFT 数据，而不是 Cosmos 3 的新设计。证据在 Cosmos-Reason2 这一行：它是 NVIDIA 上一代面向物理推理的 VLM，同样经过领域数据训练，在驾驶组上只比 Cosmos3-Super 低 7.1 分，而 Qwen3-VL-32B 低 38.6 分。驾驶组的三个基准中有两个是自建的：AVSpecialCollision 每类 100 段视频；AVSpecialStopBehavior 把停车标志前的行为分成五类，每类只有 10 段，共 50 段（§6.1）。在后者上，Qwen3-VL-32B 得 18.4、Gemini 3.1 Pro 得 16.3，都低于五选一的随机水平 20%，Cosmos3-Super 得 81.6。我的理解是，这样的差距更像是 SFT 让模型学会了自建标签的约定，而不是一般意义上的驾驶理解更强。智能基础设施组的 VANTAGE-Bench 和 TAR 也是 NVIDIA 的基准，SFT 数据中包含 TAR 的视频（§3.1.2）。
+
+**说明了什么。** 在 Qwen3-VL 上继续预训练并做 Physical AI SFT，能大幅提升领域任务，同时基本保住通用能力。
+
+**没说明什么。** 这组结果与“统一”无关。Table 10 评测的是单独训练的 Reasoner，它在生成训练开始之前就训好了（4.4 节），无论有没有生成塔，这些数字都一样。
+
+### 5.2 C2：统一的收益：理解塔帮助生成，一个骨干接管多种条件
+
+“为什么要统一”需要正面证据，报告给了三组。最直接的一组在 App. E.1：用 Nano 的结构训练两个模型，生成塔都“从头训练”，只把理解塔从 Qwen3-VL-8B 换成 Cosmos3-Nano Reasoner；两者都在 256p 和 480p 上用 256 张卡训练 9 万步，再在 PAIBench 上评测（Table 28）。PAIBench 的总分是画质分和领域分的平均：画质分聚合帧一致性、运动平滑度、美学和图文对齐等自动指标，领域分由 VLM 逐条核对物理和语义是否正确（§6.2.2）。
+
+| 任务 | 理解塔 | 总分 | 领域分 | 画质分 | 机器人子项 |
+|---|---|---:|---:|---:|---:|
+| 文生视频 | Cosmos3 Reasoner | 74.3 | 75.7 | 73.0 | 71.3 |
+| 文生视频 | Qwen3-VL-8B | 73.3 | 73.7 | 73.0 | 66.5 |
+| 图生视频 | Cosmos3 Reasoner | 79.4 | 80.8 | 78.1 | 77.0 |
+| 图生视频 | Qwen3-VL-8B | 79.0 | 80.0 | 78.0 | 74.0 |
+
+换成经过 Physical AI 微调的理解塔后，领域分提高，画质分不变，提升集中在机器人子项（文生视频 +4.8，图生视频 +3.0）。这支持“理解塔中的领域知识能经注意力传给生成塔”，而且影响的是生成什么，不是画得多清楚。不过图生视频的六个领域子项并非全部提升：常识子项从 89.7 降到 89.0，驾驶子项从 59.8 降到 59.4；正文称常识子项提高了 0.7，与表中方向相反。
+
+第二组是视频转换（§6.2.4）。前代 Cosmos-Transfer2.5 为每种控制信号单独挂一个 ControlNet 分支，Cosmos 3 则把控制视频当作干净条件放进序列，用一个骨干处理所有控制。在 PAIBench-C 的 600 段机械臂、驾驶和第一人称视频上，Cosmos 3 两个规模中至少有一个在每项指标上不弱于前代：边缘 F1 为 0.50 对 0.45，深度的尺度不变误差为 0.58 对 0.68，分割 mIoU 为 0.72 对 0.68，模糊 SSIM 都在 0.90 到 0.91（Table 16）。在驾驶场景地图条件下，人工评的画质为 2.86 和 2.82 对 2.59（满分 3），车道线忠实度三者相当（Table 17）。
+
+第三组是音频（App. E.3）。从同一个预训练 checkpoint 出发，分别用纯视频数据和音视频数据继续训练 2 万步，加入音频的版本文生视频总分 79.1 对 78.6，图生视频 82.2 对 81.7，画质分不变（Table 30）。加入音频至少没有损害视频。
+
+**说明了什么。** 在这个框架内，更懂物理领域的理解塔能小幅改善生成的领域正确性；一个骨干可以替代逐控制信号的适配分支；多加一种模态不伤原有模态。
+
+**没说明什么。** 第一，三组差异只有 0.4 到 2.0 分，都是单次运行，领域分由 VLM 判定。第二，E.1 中生成塔“从头训练”，与主配方用 Reasoner 权重初始化生成塔不同，所以它只检验理解塔提供的上下文，不检验这一初始化。第三，视频转换的对照是前代模型，报告没有交代它的规模和训练数据，而 Cosmos 3 至少有 16B。第四，也是最重要的：没有任何实验与同等算力下分开训练的专用模型比较，生成对理解的反向作用更没有被测过。
+
+### 5.3 C3：动作中期训练提供可复用的世界-动作先验
+
+这个主张要成立，需要说明“见过跨机体动作数据”的 checkpoint 适配下游动作任务更快更好。作者比较两种初始化（§6.2.5）：PT-init 从只做过图像、视频、音频预训练的 checkpoint 出发，没见过动作；MT-init 从中期训练 checkpoint 出发。两者后训练的配方、模型规模、数据和算力相同。下表转写自 Table 18：
+
+| 初始化 | 驾驶 ID：RRE（°）/ ATE（m）↓ | 相机 FD：RRE（°）/ ATE（m）↓ | 第一人称 FD：PSNR ↑ | 机器人 FD：PSNR ↑ |
+|---|---|---|---:|---:|
+| Super，MT-init | 0.232 / 0.90 | 0.142 / 0.99 | 16.19 | 26.04 |
+| Super，PT-init | 0.284 / 1.32 | 0.293 / 1.82 | 15.34 | 22.69 |
+| Nano，MT-init | 0.211 / 0.98 | 0.147 / 1.24 | 16.12 | 25.52 |
+| Nano，PT-init | 0.249 / 1.20 | 0.172 / 1.61 | 15.22 | 23.24 |
+| 外部基线 | DepthAnything3：0.312 / 9.29 | HY-World 1.5：0.377 / 1.39 | LOME：9.36 | Ctrl-World：22.99 |
+
+RRE 是相邻帧之间的相对旋转误差，ATE 是整条轨迹的绝对误差。驾驶 ID 从自有驾驶数据的视频中反推自车轨迹；相机 FD 根据首帧和给定的相机轨迹生成视频，再用 DepthAnything3 从生成视频中估计轨迹，与给定轨迹比较；第一人称 FD 在 HWB 的视频上进行，机器人 FD 在 DROID 上给定首帧和 16 步末端动作、预测之后的 16 帧，两者都用生成帧与真实帧的 PSNR 衡量。
+
+四个领域、两个规模的比较中，每一项指标都是 MT-init 更好；机器人 FD 上，Super 提高 3.35 dB，Nano 提高 2.28 dB。适配一个中期训练没见过的环境，更能说明先验的价值（Table 20）。作者在 LIBERO-10 上用第三人称和腕部两个视角做后训练，每个 checkpoint 跑 500 次 rollout：
+
+| 后训练迭代 | 500 | 1000 | 1500 | 2000 |
+|---|---:|---:|---:|---:|
+| Nano，MT-init | 24.6% | 91.4% | 95.8% | 97.4% |
+| Nano，PT-init | 0.0% | 73.8% | 93.4% | 95.2% |
+
+把 500 次 rollout 视为独立试验做两比例 z 检验，1000 步时的差距非常显著，z≈7.6；2000 步时 2.2 个百分点的差距不显著，z≈1.9。所以 MT-init 的优势主要是适配更快，最终水平接近。中期训练的动作数据里没有 LIBERO，这是本节最干净的一组迁移证据。需要注意，作者称 LIBERO 是没见过的机体和环境，但 LIBERO 的仿真机械臂同样是 Franka Panda，这一点来自 LIBERO 本身的设定而非本报告；所以它新在仿真画面、相机和控制接口，而不是机械臂的构型。
+
+**反直觉之处：** 只做过视觉预训练的 PT-init，在 DROID 的 FD 上已经与专门的 Ctrl-World 持平：Nano 为 23.24 dB，Ctrl-World 为 22.99 dB，Super 为 22.69 dB。也就是说，大规模视频预训练本身就提供了很强的动力学先验，中期训练是在此之上再加 2 到 3 dB。
+
+报告还用两组实验直接检验动作数据之间能否互相帮助。第一组是跨领域协同矩阵：每个格子用行、列两个领域各一半的数据训练 4000 步，对角线是只用行领域训练 2000 步，这样行领域的训练量相同（§6.2.5）。
+
+![Figure 28: Synergy across action domains](Cosmos3技术报告-assets/figure-28-action-synergy.png)
+
+**读图：** 行是评测领域，列是加入的共训领域，格中给出分数和相对对角线的变化；绿色表示正迁移，红色表示干扰，符号已调整为 PSNR 越高、MSE 越低都算更好。四个面板分别是 FD 的 PSNR、ID 的 MSE、策略模式的 PSNR 和 MSE，策略模式取 4 次 rollout 中最好的一次。读图时关注两处：相机运动和 WidowX 这类单域基线弱的行几乎全绿，例如相机 FD 加入驾驶数据后从 11.96 升到 12.82；驾驶的 FD 行、相机运动的策略 MSE 行则出现红格，加入 Google Robot 或 WidowX 后变差。Franka 两行的多数格子变化很小，FD 只在加入 Google Robot 时提升约 0.5 到 0.8 dB；这两个领域分别只有 23 和 4 小时数据，单域训练很快饱和。每格都是单次运行，共训格子的总训练步数是对角线的两倍。
+
+第二组在 App. E.4：在玩具任务 PushT 上用 Edge 训练，三个单模式模型各训 2000 步，一个联合三种模式的模型训 6000 步（Table 31）。联合模型的 ID 误差从 $1.11\times10^{-3}$ 降到 $3.09\times10^{-4}$，策略覆盖率从 74.1% 升到 77.3%，FD 的 PSNR 却从 27.13 降到 26.22。
+
+**说明了什么。** 后训练条件相同时，MT-init 在所有动作任务上都更好，适配新环境明显更快；不同领域的动作数据之间大多是正迁移，单域表现弱的领域获益最多。
+
+**没说明什么。** 第一，MT-init 与 PT-init 的差别不只是动作数据：中期训练还加入了占视频 43.9% 的领域片段、合成数据和视频转换数据，Nano 多训了 2.4T token。作者把收益归给“统一的动作中期训练”，现有对照无法区分动作数据和领域视频各自的贡献。第二，四个评测领域中至少三个在中期训练里见过同源数据：机器人动作数据中的 Franka 部分就包含 DROID（Table 4），驾驶 ID 的评测集和中期训练的驾驶数据都来自 NVIDIA 自有路采，相机 FD 的评测片段同样用 DepthAnything3 标注位姿，而训练用的相机位姿本身也由 ViPE 和 DepthAnything3 估计（4.5 节）。所以 DROID 上的收益有一部分可能是“提前见过目标数据”，相机 FD 的指标也可能对 Cosmos 3 有利（推断）。第三，协同矩阵和 PushT 实验都让共训模型多训了一倍或两倍的步数，没有“单域训满 4000 步”的对照，正迁移可能部分来自多训；PushT 中联合训练后 FD 反而变差，说明三种模式之间也有冲突。第四，外部基线大多不在同一条件下：驾驶 ID 的 VGGT 和 DepthAnything3 是零样本的通用几何模型，而 Cosmos 3 在同源驾驶数据上后训练过；LOME 在第一人称 FD 上只有 9.36 dB，作者自己也归因于分布偏移。
+
+### 5.4 C4：后训练出的 DROID 策略达到当时最好
+
+报告在三个基准上评测 Cosmos3-Nano-Policy-DROID（§6.2.5）。RoboLab 是一个高保真仿真基准，有 120 个语言指令任务，每个任务分别用模糊、默认、具体三种详细程度的指令测试，每种跑 10 次 rollout；所有对比策略都用在 DROID 上微调过的现成 checkpoint。RoboLab 的作者也出现在本报告的贡献者名单中。下表转写自 Table 19：
+
+| 模型 | 模糊指令 | 默认指令 | 具体指令 | 复杂任务 · 模糊指令 |
+|---|---:|---:|---:|---:|
+| Cosmos3-Nano-Policy-DROID（MT-init） | 20.6 | 36.8 | 39.7 | 4.1 |
+| Cosmos3-Nano（PT-init） | 16.7 | 28.1 | 30.2 | 7.1 |
+| π0.5 | 15.2 | 28.0 | 28.1 | 5.3 |
+| DreamZero | 14.9 | 25.7 | 23.9 | 4.1 |
+| GR00T N1.6 | 5.4 | 7.2 | 5.3 | 0.0 |
+
+按每种指令 1200 次 rollout 视为独立试验估算，39.7% 的 95% 置信区间约为 ±2.8 个百分点；它与 π0.5 的差距对应 z≈6.1，与 PT-init 的差距对应 z≈4.9，都远超这个范围；但同一任务的 10 次 rollout 并不独立，真实区间会更宽。
+
+**反直觉之处：** PT-init 的 30.2% 已经与 π0.5 的 28.1% 持平（z≈1.1），并高于 DreamZero。所以 Cosmos 3 策略相对 π0.5 的优势，有相当一部分来自 16B 视频预训练骨干本身，中期训练再贡献约 9.5 个百分点。另一个例外是复杂任务配模糊指令：MT-init 只有 4.1%，低于 PT-init 的 7.1% 和 π0.5 的 5.3%，与正文“在所有指令粒度和难度上都超过”的说法不符；这一格的样本少，但方向值得注意。
+
+RoboArena 是真实世界的众测基准：任何拥有 DROID 平台的人，都可以在自己的环境和任务上对两个策略做双盲 A/B 比较，最后汇总成排名分。报告称截至 2026-05-30 排名第一（Fig. 26），下表转写自该图的排行榜截图：
+
+| 排名 | 策略 | 分数 | 标准差 | A/B 评测次数 |
+|---:|---|---:|---:|---:|
+| 1 | Cosmos3-Nano-Policy | 1870 | 122.1 | 20 |
+| 2 | Spirit v1.6 | 1785 | 43 | 157 |
+| 3 | DreamZero | 1732 | 37.5 | 211 |
+| 4 | WALL-OSS | 1657 | 66.4 | 48 |
+| 5 | pi05_droid | 1555 | 24.3 | 799 |
+
+第一名只有 20 次评测，标准差 122.1，比它与第二名的分差 85 还大；与第三名 DreamZero 的分差 138 也只略超一个标准差。所以截图时刻的“RoboArena 第一”统计支持很弱，作者在正文中也说期待更多社区评测来验证。
+
+MolmoSpaces 是一个强调受控变化下泛化能力的仿真基准。报告称在 All Combined 设置下以 39.0% 的成功率排名第一，且没有为它做任何调参（§6.2.5）。从 Fig. 27 的截图看，第二名 WALL-OSS-0.5 为 38.5%，两者只差 0.5 个百分点，基本持平；截图中的 All Combined 还取消勾选了 Pick-v1 和 Pick & Place-v1 两个任务，并处在“不使用 MolmoBot 数据”的分组下。π0.5 DROID 在同一分组中为 17.8%。
+
+最后，策略同时预测了视频，报告检查了视频和动作是否一致（App. E.5）。作者把策略在 RoboLab 中预测的动作块放进仿真器执行，再与策略同时预测的视频比较：第三人称视角的 PSNR 为 23.19 dB，腕部视角为 17.33 dB。真机方面只有定性画面（Fig. 25）。
+
+**说明了什么。** 在 RoboLab 这个大样本仿真基准上，Cosmos 3 策略明显超过 π0.5 和 DreamZero，中期训练在同等后训练下带来约 9.5 个百分点的提升。
+
+**没说明什么。** 第一，按仓库 π0.5 笔记中的结构，π0.5 约 3B，而 Cosmos 3 策略是 16B，输入分辨率更高、用三个视角，并依赖两张高端 GPU 推理；没有同规模或同推理预算的对照。第二，真实世界证据只有 20 次众测对比和几张定性画面，没有成功率。第三，视频-动作一致性的 PSNR 没有参照，报告没有给出“直接复制当前帧”这类简单预测能得到多少 PSNR，因此 23.19 dB 说明不了一致性有多强。第四，策略只在一种机体上后训练过，且这个机体的数据已经出现在中期训练中（5.3 节）。
+
+### 5.5 C5：生成质量在 Physical AI 场景领先开源模型
+
+这个主张的直接证据是视频生成评测，报告用了三个自动基准和两个人工评测（§6.2.2）。PAIBench-G 有 1044 个图文提示，覆盖人类、自动驾驶、常识、机器人、物理、工业六个领域，每个提示生成 5 个种子，总分由画质分和 VLM 判定的领域分各占一半；作者发现公开榜单的 VLM 判分不可复现，于是改用 Qwen2.5-VL-72B 判分。Cosmos HUE 是作者新建的人工评测：从 PAIBench-G 抽 100 个提示，每个生成 5 个视频；GPT-5.2 为每个提示自动生成若干“是 / 否 / 不确定”的原子问题，“是”总表示期望的结果，再由两名标注员独立回答，分歧交给第三人裁决；作者估计分数的 95% 置信区间约为 ±0.6 分（App. F）。Human World Bench（HWB）是 180 个第一人称手部操作的图生视频样本，人工判断是否遵循指令、是否符合物理，取两项通过率的平均。
+
+| 模型 | PAIBench-G 文生视频：总分 / 领域 / 画质 | HUE 文生视频 | HUE 图生视频 | HWB |
+|---|---|---:|---:|---:|
+| Cosmos3-Super | 80.0 / 86.8 / 73.1 | 89.3 | 89.6 | 71.9 |
+| Cosmos3-Nano | 79.4 / 85.8 / 73.0 | 87.6 | 88.6 | 66.9 |
+| Wan2.2-A14B | 78.0 / 83.2 / 72.8 | 88.2 | 88.4 | 60.7 |
+| Cosmos-Predict2.5-14B | 76.4 / 79.5 / 73.2 | 82.1 | 83.0 | 38.7 |
+| Veo-3.1（闭源） | 79.1 / 85.2 / 72.9 | 91.3 | 89.7 | 67.8 |
+| Seedance-1.5-Pro（闭源） | 76.9 / 82.1 / 71.6 | 90.0 | 87.6 | — |
+| 真实视频 | — | 93.6 | 94.4 | — |
+
+（Table 12、Table 14）
+
+**反直觉之处：** 自动指标和人工评测对“Cosmos 3 与闭源最强模型谁更好”给出了相反的结论。PAIBench-G 上 Cosmos3-Super 以 80.0 对 79.1 超过 Veo-3.1，报告据此称其超过闭源模型；但在同一批提示词的 HUE 人工评测中，文生视频是 Veo-3.1 以 91.3 对 89.3 领先，Seedance-1.5-Pro 也以 90.0 领先，图生视频则基本持平（89.6 对 89.7）。PAIBench-G 的画质分在所有模型间几乎一样，都在 71.6 到 73.2 之间，总分的差距几乎全部来自 VLM 判定的领域分。另外，Nano 和 Super 在 PAIBench-G 上只差 0.6 分；在机器人操作场景的图生视频基准 RBench 上，Nano 甚至略高（58.4% 对 58.1%），只有人工评测能区分出两者。因此，在开源模型中领先是可靠的，“超过闭源”只在 VLM 判分下成立。按作者给出的 ±0.6 区间，Super 在 HUE 上对 Wan2.2-A14B 的 1.1 分领先勉强显著，但同一视频的多个问题并不独立，真实区间会更宽。
+
+Physics-IQ 用真实拍摄的 396 个物理场景，检验生成的后续运动是否与真实结果一致，分数按真实视频之间的一致性归一化到 0 到 100（§6.2.2）。Cosmos3-Super 在图生视频模式下得 43.8，Sora2 为 42.3；在视频续写模式下得 59.7，Magi-1 为 56.0；用奖励模型做 N 选一后分别升到 48.9 和 63.4（Table 13）。这里 Cosmos 3 也用了迭代改写的提示词。这些分数离 100 还很远，说明生成的物理过程与真实结果仍有明显差距。HWB 上 Super 以 71.9 领先 Veo-3.1 的 67.8；中期训练中 41.3K 小时的第一人称双手操作数据与这个评测的领域接近，可能是领先的原因之一（推断）。
+
+图像方面，下表转写自 Table 11 的部分列。UniGenBench 用 Gemini 3.1 Pro 逐条核对提示中的考点，作者在原有 600 个提示外加了 570 个 Physical AI 提示；CVTG 用 OCR 检查图中文字的渲染，GNED 越高越好；HPSv3 是学出来的人类偏好分。
+
+| 模型 | UniGenBench：全部 / 原始 / 物理 | CVTG 英文 GNED | CVTG 中文 GNED | HPSv3 |
+|---|---|---:|---:|---:|
+| Cosmos3-Super-Text2Image | 91.36 / 93.34 / 89.54 | 80.88 | 32.02 | 11.60 |
+| Cosmos3-Super（基座） | 87.33 / 85.21 / 89.64 | 66.77 | 8.48 | 9.49 |
+| Gemini 3 Pro Image（闭源） | 90.69 / 92.81 / 89.74 | 59.24 | 46.00 | 11.78 |
+| Qwen-Image-2512 | 84.25 / 87.32 / 81.44 | 79.68 | 46.33 | 11.03 |
+| Hunyuan 3.0 | 84.02 / 87.68 / 80.67 | 71.40 | 49.05 | 11.93 |
+
+后训练使 UniGenBench 原始子集从 85.21 升到 93.34，物理子集却没有提升（89.64 对 89.54），说明物理场景的提示遵循主要来自基座，后训练提升的是通用提示。中文文字渲染明显弱于其他模型，人类偏好分也不是最高。Gemini 3 Pro Image 的英文分偏低，主要因为它常把文字改成大写，排除这一点后为 75.97（Table 11 脚注）。
+
+公开排行榜的成绩需要结合提交方式看。文生图专家在 Artificial Analysis 众测榜上是开源第一、总排名第四，但提交用的是一个智能体流程：GPT-5.5 扩写提示词，Gemini 3.1 Pro 给生成图打分并列出缺陷，再由 GPT-5.5 重写正负提示词，最多重写两轮，取得分最高的一张图（App. B.7）。所以这是“模型加两个前沿大模型”的系统成绩。图生视频专家是开源第一，但含闭源模型在内只排第 22（Fig. 19）。
+
+音频方面，作者在 144 个非语音提示上，用多个前沿多模态模型分阶段评审（§6.2.3，Table 15）。Cosmos 3 在“声音是否与画面事件对应”的语义分上最高，Nano 为 8.35，Seedance-1.5-Pro 为 8.21；但在音质分上明显落后，Nano 为 6.32，Seedance 为 7.06；两项平均后的总分低于 Seedance 的 7.64 和 Veo-3.1 的 7.45。也就是说，筛选与画面因果对应的音频数据带来了事件对齐，低层音质还有差距。
+
+最后是合成数据的贡献。作者从同一个预训练模型出发，分别加入每套合成数据微调，在 PAIBench-G 文生视频上评测（App. C.7）。下表列出总分和三个领域子项相对基线的变化，转写自 Table 26：
+
+| 加入的合成数据 | 总分 | 自动驾驶 | 机器人 | 人类 |
+|---|---:|---:|---:|---:|
+| 基线（预训练） | 79.67 | 70.86 | 87.37 | 85.46 |
+| SDG-DriveSim | +0.09 | −0.38 | +0.89 | −0.55 |
+| SDG-RobotSim | −0.01 | −1.03 | +0.23 | −0.47 |
+| SDG-Warehouse | +0.07 | +0.29 | +0.60 | −0.45 |
+| SDG-PhyxSim | −0.05 | −1.42 | +0.80 | −0.69 |
+| SDG-SynHuman | +0.12 | +0.47 | +1.23 | −0.38 |
+| 五套合用 | +0.10 | +0.33 | +0.31 | −0.47 |
+
+**反直觉之处：** 对口的合成数据并没有提升对口的领域。驾驶合成数据让自动驾驶子项下降 0.38，数字人合成数据让人类子项下降 0.38；人类子项在所有六种配置下都下降，作者归因于仿真与真实之间的差距在人的外观和动作上尤其大。五套合用的总分只比基线高 0.10，没有报告方差，微调步数和是否混入真实数据也没有交代。作者据此称合成数据带来“广泛而均衡的提升”，但这样的变化幅度不足以支持这个结论。
+
+**说明了什么。** 在开源模型中，Cosmos 3 的视频生成在自动和人工评测上都领先；它在第一人称手部操作和物理续写上尤其强；音频的事件对齐好于闭源模型。
+
+**没说明什么。** 第一，Cosmos 3 的输入经过前沿大模型改写，基线没有，提示词工程的贡献拆不开；排行榜成绩还包含智能体式的多轮挑选。第二，PAIBench-G、Cosmos HUE、PAIBench-C 等主要基准由 NVIDIA 或本报告的作者参与建立，负向提示词和采样参数又是在自动基准上调的（4.8 节）。第三，结构化 caption 和合成数据对生成质量的贡献，前者没有数字，后者幅度太小。
+
+### 5.6 证据索引
+
+| 主张 | 直接证据 | 对照 / 消融 | 判断 |
 |---|---|---|---|
-| 单一 omnimodal backbone 可覆盖理解与多种生成模式 | Figure 1、Table 10–20；同一架构支持 T2I/T2V/I2V/音频/transfer/FD/ID/policy | 统一 token layout、Reasoner tower ablation、不同 post-trained heads | **结构能力成立；统一收益部分支持**。不同任务实际依赖不同数据和 post-training。 |
-| Reasoner 的 Physical AI 表示有助于 Generator | Table 28：T2V Domain `73.7→75.7`，Quality 基本不变；I2V Domain `80.0→80.8` | 仅替换 understanding tower，Generator 从 scratch 训练 | **支持有限范围**。更强的是 domain score，不是整体视觉质量。 |
-| action mid-training 学到可迁移 action prior | Table 18、20、Figure 28/29；MT-init 在 FD、ID 和 LIBERO 早期适配更好 | PT-init 与 MT-init 使用相同后训练预算；action 域 pairwise synergy | **较强但非普遍支持**。迁移依赖目标域，部分组合存在 interference。 |
-| 统一 action 模式比单独训练更好 | Table 31：joint FD/ID/policy 的 ID MSE `1.11e−3→3.09e−4`，policy coverage `74.1%→77.3%` | PushT 上每个 mode 匹配优化步数 | **支持 trade-off**：FD PSNR `27.13→26.22`，并非所有指标都提升。 |
-| 视频生成更符合物理世界 | Physics-IQ、Cosmos HUE、HWB、PAIBench-G、RBench | 自动指标 + human evaluation；5 seeds 或 single seed，模型/评测设置不同 | **结果强，但证据边界明显**：物理分数并不等同于真实环境可控动力学。 |
-| action/video 生成可以成为 robot policy | DROID 后训练、RoboLab、RoboArena、MolmoSpaces、Table 37 | RoboLab 任务 success、RoboArena pairwise、RoboLab simulator rollout | **policy 结果支持可用性**，但没有验证长时域安全、uncertainty、真实 deployment distribution 或 planner。 |
-| 统一视频 transfer 可替代专用 ControlNet 分支 | Table 16/17；Cosmos3-Nano/Super 在不同 control metric 上超过 baseline | 与 Cosmos-Transfer2.5 对比，single-control 和 driving transfer | **部分支持**：两种规模分别领先不同指标，不能解释为每个设置都全面优于 baseline。 |
+| C1 | 5.1 节；Table 10 | 初始化来源 Qwen3-VL；前代 Cosmos-Reason2 | 支持；领域领先主要来自 SFT 数据，与统一无关 |
+| C2 | 5.2 节；Table 28、Table 16–17、Table 30 | 换理解塔；单骨干对逐控制分支；有无音频 | 部分支持；差异小、单次运行，没有与分开训练的模型比较 |
+| C3 | 5.3 节；Table 18、Table 20、Fig. 28、Table 31 | MT-init 对 PT-init；跨领域和跨模式共训 | 部分支持；LIBERO 的适配速度最干净，其余混有领域视频、同源数据和额外训练量 |
+| C4 | 5.4 节；Table 19、Fig. 26–27、App. E.5 | π0.5、DreamZero、PT-init | RoboLab 上支持；RoboArena 和 MolmoSpaces 的“第一”统计支持弱 |
+| C5 | 5.5 节；Table 11–15、Table 26 | 开源与闭源模型；合成数据消融 | 开源领先支持；“超过闭源”只在 VLM 判分下成立；合成数据的贡献未验证 |
 
-### Fairness of baselines
+跨主张看，有三类混杂因素贯穿全文。第一是评测输入：Cosmos 3 的生成评测都经过前沿大模型改写提示词，部分排行榜成绩还包含智能体式挑选，基线没有同等处理。第二是评测者：大量基准由 NVIDIA 建立，领域 SFT 数据与部分基准同源，负向提示词与采样参数又在自动基准上调过。第三是训练量：MT-init 对 PT-init、协同矩阵和 PushT 实验中，“更多类型的数据”总是和“更多训练”同时出现。
 
-- Reasoner 对比涉及不同模型规模、预训练来源和闭源系统，表格中的 group average 不等于严格同预算比较。
-- Generator 对比经常使用各模型推荐参数，但 Cosmos 3 评测使用 Claude/Reasoner prompt upsampling，使 prompt distribution 与训练格式一致；若其他模型的 prompt pipeline 不完全相同，结果会混入 prompt engineering。
-- T2I、I2V 和 policy 的最佳结果来自 post-trained 专家，而非单一的 base Cosmos3-Nano/Super；与未 post-train 的 baseline 比较时，必须明确区分 checkpoint 阶段。
-- RoboArena、Artificial Analysis 等 leaderboard 是带日期的动态结果，不能当作稳定的学术排名。
+## 6. 局限与失败场景
 
-### Gain attribution
+上面的证据边界，大多可以追溯到几个构造性的选择。下面逐条写出它们可能在什么场景下导致失败。
 
-当前证据无法完全分离以下因素：
+**理解塔冻结、注意力单向 → 生成训练对理解塔没有影响。** 单向注意力让理解 token 的前向计算与生成 token 无关，生成预训练中的冻结又挡住了生成损失的梯度（4.1、4.4 节），所以生成数据中的物理知识没有路径回到理解塔；即使后续阶段解冻过，评测用的 Reasoner 也是单独训练的。作者在引言中主张“理解需要推想世界的未来演化”，这正是生成可能帮助理解的地方，但在现有设计下不会发生，也没有被测过。我的判断：需要回答“如果这样做会怎样”的物理推理任务，只能依赖理解塔自己的 SFT 数据，生成塔学到的动力学帮不上忙。
 
-1. MoT 双塔和 joint attention；
-2. Qwen3-VL 初始化与 Reasoner SFT；
-3. `767M` images、`347.7M` videos、结构化 caption 和 synthetic data；
-4. action/transfer mid-training 的数据混合；
-5. prompt upsampler、negative prompt、sampling steps 和 CFG；
-6. 任务特定 post-training 和部署优化。
+**伪动作只描述运动学结果 → 依赖力和接触的任务没有动作先验。** 动作被表示为位姿差分和抓取状态（4.5 节），力、力矩、接触状态和控制器延迟都不在表示里。插接、拧紧这类结果取决于力的任务，同一条位姿轨迹可能对应成功也可能对应失败，中期训练学到的先验帮不上忙（推断）。策略后训练又换成了绝对关节位置和新的动作层（4.6 节），每接入一个新机体或新环境仍要后训练，LIBERO 上需要约 1000 步才达到九成成功率（Table 20）。
 
-论文的单因素消融支持 Reasoner tower、FPS modulation、audio co-training 和 action-mode synergy，但没有提供覆盖整个训练 recipe 的等数据、等计算、等 prompt 的完整 attribution matrix。
+**动作先验以人手和车辆为主 → 对其他机械臂和人形机器人的直接帮助有限。** 61.3K 小时动作数据中机器人不到一成，其中八成来自 AgiBot（4.5 节）。对 DROID 之外的机械臂、移动操作或人形机器人，中期训练能提供多少直接先验，现有证据只有 LIBERO 一个新环境的适配速度。
 
-### Missing decisive experiments
+**策略依赖大模型和多卡推理 → 对延迟敏感的任务可能不适用。** 策略是 16B 模型，每个去噪步仍要处理未来视频 latent，需要两张 RTX Pro 6000 才能部署，一次输出约 2.1 秒的动作块（4.6 节）。报告没有给出单次推理延迟，也没有测试需要快速反应的任务，例如接住运动的物体或应对突然的碰撞；作者只是定性地说策略对人为干预“鲁棒”。
 
-最能改变结论的实验是：
+**生成评测依赖改写器和自建基准 → 换一种用法或一套评测，优势可能缩小。** 推理时的 JSON 改写由前沿大模型完成（4.8 节），如果用户直接输入短句，或者用较弱的改写器，生成质量会受影响，报告没有给出不改写时的分数。自动基准的 VLM 判分与人工评测在与闭源模型的比较上方向相反（5.5 节），用 VLM 判分做模型选择或调参，可能放大与真实偏好不一致的部分。
 
-1. 固定数据、模型规模、token budget、prompt 和 post-training，只比较 shared MoT、完全独立 towers、shared single tower 三种架构。
-2. 对 `Reasoner → Generator` 迁移做 matched initialization：相同 VLM 初始化、相同 SFT 数据、相同 Generator budget，分离 Reasoner SFT 的作用。
-3. 关闭 prompt upsampling 和 synthetic SDG 数据，分别报告 T2V/I2V/Physics-IQ/HUE 的下降幅度。
-4. 在同一 embodiment 上比较 action-only、video-only、joint video-action，并在固定 action 数据量下做长时 closed-loop evaluation。
-5. 报告 action-conditioned rollout 的 horizon scaling、calibrated uncertainty、OOD intervention、失败恢复和安全约束，而不是只报告短窗口 PSNR 或单次成功率。
-6. 在多个新 embodiment 上测试 zero-shot 或少量数据 adaptation；当前统一 action projection 并不能证明无需 embodiment-specific calibration。
+**只评测几秒的片段 → 作为长时模拟器或策略评估器的能力未知。** 生成评测是 5 到 8 秒的片段，FD 只预测 16 帧，策略一次输出约 2 秒。作者展望用 Cosmos 3 生成训练环境，也说机器人 FD 可以用来评估策略（§1、§6.2.5），但没有测试长时间自回归 rollout 的误差累积，也没有真的用它评估或训练过策略。Physics-IQ 最高只有 63.4 分（5.5 节），说明生成的物理过程离真实结果还有明显差距。
 
-## 关键与非常规结果
+**仿真合成数据与真实之间有差距 → 涉及人的场景反而变差。** 五套合成数据在人类子项上全部带来下降（5.5 节）。如果想用 Cosmos 3 生成含人的合成数据去训练下游模型，现有证据提示要先检查人的外观和动作是否可信。
 
-### 1. 强视频分数与“真正 world model”不是同一件事
+## 7. 我的判断
 
-**论文事实：** Cosmos3-Super 在 Physics-IQ、HUE、HWB 和 PAIBench-G 上都很强，HWB 达到 `71.9`，高于表中 Veo-3.1 的 `67.8` 和 Wan2.2-A14B 的 `60.7`。
+综合来看，这是一份工程量巨大、开源诚意很足的系统报告：它把 VLM、视频生成、视频转换、音频和世界-动作模型装进一个可后训练的骨干，在开源模型中几乎全面领先；但标题所主张的“统一”，其收益只有小幅证据，摘要里最醒目的几项排名统计支持不足。
 
-**分析推断：** 这些结果说明模型能生成更符合 prompt、物理外观和人类运动先验的视频，但没有直接说明它能在未见 action 下正确预测状态转移，更没有说明 planner 可以利用这些预测做安全决策。Cosmos 3 更准确的定位是“具有 action/transfer 接口的可适配生成式 backbone”，而非已经完成验证的 model-based RL environment。
+**问题价值：高。** Physical AI 需要的理解、模拟和行动能力分散在不同模型中，一个可以按需后训练的开源骨干，对缺少算力的研究者价值很大；同时发布的五套合成数据和人工评测基准也有独立价值。
 
-### 2. action mid-training 的收益主要体现在适配速度和跨域先验
+**新颖性：主要在整合与规模。** 双塔 MoT 来自 MoT 和 BAGEL 一系，文本自回归加图像扩散来自 Transfusion，流匹配和 3D MRoPE 都是现成组件，位姿差分的伪动作和 6D 旋转也各有前作。新东西是：按物理时间对齐视频、音频和动作的位置编码，用一套加噪掩码同时定义 FD、ID 和策略，以及把这些推到 64B 规模、61.3K 小时动作数据和真机策略。
 
-**论文事实：** Camera Motion 的 action 共训使 FD PSNR 从 `11.96` 上升到 `12.82`；WidowX-250 与 Google Robot 共训带来 `+1.39` 和 `+0.89` 的 FD PSNR 增益。MT-init 在 LIBERO 500 次迭代时已经超过 PT-init `24.6%` 对 `0%`。
+**技术正确性：设计自洽。** 单向注意力、冻结理解塔和理解塔缓存三者互相支撑，保证了理解不退化和推理的效率；在归一化动作空间中定义流匹配损失也是正确的选择（见 4.5 节补充解释）。问题不在设计本身，而在作者对收益来源的归因：多处把小幅差异或混杂的对照，解释为“统一的收益”和“动作中期训练的收益”（见 5.2、5.3 节）。
 
-**为什么值得记录：** 这比“同一模型在多个 benchmark 上涨点”更接近 foundation model 的实际价值：预训练 action domains 可以缩短新任务/新 embodiment 的 adaptation。与此同时，Figure 28 也显示一些组合出现负迁移，因此 action mixture 需要按目标域和数据规模设计，而不是盲目堆数据。
+**实验充分性：覆盖极广，受控对照少。** 报告覆盖了几十个基准，但真正只改变一个因素的对照，只有 App. E 的几组小规模消融和 MT/PT 两种初始化，几乎都是单次运行。RoboLab 的结果样本量大、对照公平，是策略主张最可靠的证据；RoboArena 和 MolmoSpaces 的“第一”应理解为截图时刻的排名，而不是统计上的领先（见 5.4 节）。
 
-### 3. 同一 action 模型的三个方向互相帮助，但存在目标冲突
+**工程性价比：用现成权重很高，自己训练极低。** 生成塔的预训练粗算需要 150 万到 240 万 GB200 GPU 小时（4.9 节），只有极少数机构能复现。对大多数使用者，价值在于下载权重后再后训练：PT-init 在 DROID 上已能与 π0.5 持平，MT-init 再加约 9.5 个百分点。代价是推理不便宜，生成一段 720p 视频要几分钟，策略要两张高端 GPU。
 
-**论文事实（Table 31）：** PushT 上 joint FD/ID/policy 相比每个 mode 单独训练，ID MSE 相对下降约 `72%`，policy coverage 从 `74.1%` 到 `77.3%`；但 FD PSNR 从 `27.13` 降到 `26.22`。
+**可迁移性。** 可以迁移的是三个做法：冻结一个强 VLM 作为条件编码器，在旁边接一座同构的生成塔；按物理时间安排多模态的位置坐标；用状态差分的伪动作汇总多机体数据。难以迁移的是依赖力和接触的任务，以及需要低延迟反应的控制（见第 6 章）。
 
-**分析推断：** 视频重建、动作逆推和策略生成共享了某些状态—动作结构，但 FD 更偏向像素/未来状态重建，policy/ID 更偏向 action 可辨识性和控制覆盖，三者并非完全同目标。实践中需要根据最终用途设置 modality/mode loss，而不是只看 joint checkpoint 的平均性能。
+**最可能失败的场景**是把它当作长时、可交互的模拟器或策略评估器：报告只测了几秒的片段，生成的物理过程离真实也还有明显差距（见第 6 章）。
 
-### 4. 音频联合训练改善了语义对齐，却没有解决低层音质
+**最关键的缺失实验**是：在相同的中期训练 token 预算和相同的领域视频、合成、转换数据下，训练一个去掉动作数据的中期 checkpoint；再与现有的 MT-init 一起，用同样的配方后训练 DROID 策略、FD 模型和 LIBERO 策略，并在 RoboLab 上用多个种子评测，同时报告去掉 DROID 之后的中期训练结果。它能回答主线二最核心的问题：策略和动力学的提升，究竟来自动作这种模态，还是来自领域视频、同源数据和额外的训练量。
 
-**论文事实（Table 15）：** Cosmos3-Nano 的 SAV `8.35`、SA `8.33`、AVAlign `8.16`，均达到表中最高或接近最高；但 PQ `6.32`，整体 AVQ `7.34`，低于 Seedance-1.5-Pro 的 AVQ `7.64`。
+**最值得做的下一步**是检验统一的另一个方向：在中期训练中解冻理解塔，让它与生成塔联合训练，看 VideoPhy2、CausalVQA 这类物理和因果推理基准是否提升，通用能力是否退化。这决定了“理解与生成统一”究竟是双向互助，还是只是把两个模型装进了同一个 checkpoint。
 
-**分析推断：** 全模态共享的主要收益首先出现在“声音是否由画面事件引起、发生时间是否对齐”，而不是 waveform fidelity、频宽和空间音效。音频生成要成为 Physical AI 的有效传感器，还需要独立加强 acoustic quality，而不仅是增加 audio tokens。
+## 8. 与已有工作的联系
 
-### 5. 统一 transfer backbone 可以减少专用 adapter，但不是所有指标都由同一规模领先
+Cosmos 3 处在三条研究线的交汇处：统一理解与生成的多模态模型，视频生成基础模型，以及从视频先验走向机器人控制的世界-动作模型。
 
-**论文事实（Table 16/17）：** 在 depth、segmentation、blur、edge 控制上，Cosmos3-Nano/Super 分别在不同指标领先 Cosmos-Transfer2.5；在 driving map transfer 中，Cosmos3-Nano 动态物体 correspondence `0.67`、视频质量 `2.82`，Cosmos3-Super 视频质量 `2.86`。
+**与统一多模态模型。** 结构上最接近 BAGEL 和 MoT：按 token 类型分配参数，只在注意力中交互。差别在于 Cosmos 3 冻结理解塔、只允许单向注意力，并把时间轴换成物理时间来容纳音频和动作。另一条统一路线是把图像量化成离散 token、全部做自回归，例如 Chameleon，[[VQVAE_综述|VQ-VAE]] 笔记解释了这种离散化会损失什么；Cosmos 3 走 Transfusion 一路，图像、视频、音频和动作都保留连续 latent，用流匹配生成。[[Robot/WAM/WLA_reading_notes|WLA]] 同样把世界建模、语言推理和动作生成放进一个模型，但按“世界专家、动作专家”分工，Cosmos 3 则按自回归和扩散分塔。[[Robot/WAM/WorldVLA 论文综述(不建议读)|WorldVLA]] 用一个离散自回归 Transformer 同时生成图像和动作，视频预测更像训练时的辅助目标；Cosmos 3 的策略模式在推理时真正同时生成视频和动作。
 
-**证据边界：** 表中是“两个 Cosmos 变体合起来在每个指标不弱”，而不是一个统一 checkpoint 在所有指标都赢。blur SSIM、静态结构和 environment 分数还接近饱和，因此不能把有限增益全部归因于去掉 ControlNet。
+**与视频生成基础模型。** 生成塔的视频 VAE 直接取自 Wan2.2-TI2V-5B，Wan2.2-A14B 也是主要的开源对照。[[Video/Wan2.1技术报告|Wan2.1]] 用冻结的 umT5 编码文本，经交叉注意力注入扩散 Transformer；Cosmos 3 把这一环换成了一整座逐层提供表示的 VLM 塔，App. E.1 的消融检验的正是这一替换的价值（5.2 节）。两者都把大量篇幅放在数据清洗、caption 和训练系统上，也都没有完全拆开数据、caption、提示词改写和结构各自的贡献。
 
-### 6. Reasoner 的作用更像物理/领域条件器，而不是直接提高画质
+**与 VLA 和世界-动作模型。** [[Robot/VLA/PI/Pi_0.5综述|π0.5]] 的结构可以看作 Cosmos 3 双塔的缩小版：VLM 处理图像和指令前缀，一个 300M 的动作专家用独立参数对动作去噪，信息同样只从 VLM 流向动作专家。Cosmos 3 把这个“动作专家”换成与 VLM 同等规模的生成塔，并让它同时对未来视频去噪；π0.5 不预测未来画面，在 RoboLab 上与只做过视觉预训练的 Cosmos 3 持平（5.4 节）。[[Robot/WAM/DreamZero_Technical_Report|DreamZero]] 从 Wan2.1-I2V-14B 出发，在单一机体上联合去噪视频和动作，是 Cosmos 3 策略模式最直接的前身，也是 RoboLab 和 RoboArena 上的对照；Cosmos 3 的区别是在后训练之前先做跨机体的动作中期训练。[[Robot/WAM/UniPi_技术总结|UniPi]] 先生成视频计划、再用逆向动力学恢复动作，FD 和 ID 是两个模型；Cosmos 3 把它们变成同一个模型的两种掩码。[[Robot/WAM/ShadowDancer_论文总结|ShadowDancer]] 用同一动态的两份不同外观渲染，学出跨外观、跨机体的隐动作表示；Cosmos 3 则直接用显式的位姿差分统一动作，不需要学隐动作，但也只能覆盖能测出位姿的机体。[[Robot/WAM/DreamerV4_技术报告|Dreamer 4]] 在学到的世界模型里想象 rollout，并用奖励和价值头做强化学习；Cosmos 3 能生成动作条件下的未来，却没有奖励、价值和策略优化的闭环。
 
-**论文事实（Table 28）：** 把 Generator 的 understanding tower 从 Qwen3-VL-8B 换成 Cosmos3 Reasoner 后，T2V Domain `73.7→75.7`，Robot 子项 `66.5→71.3`，但 Quality 仍为 `73.0`；I2V 也主要提升 Domain，而非 Quality。
-
-**分析推断：** Reasoner SFT 的价值主要是提供 Physical AI 语义、空间和物理条件表示，让 Generator 更容易学会“生成什么”；高频视觉细节仍由 Generator 数据和 denoising capacity 决定。这个结果支持双塔分工，但不支持“Reasoner 越强，视频画质必然越高”。
-
-## Assumptions and Inductive Biases
-
-### Explicit assumptions
-
-- 所有 embodiment 的 action 可以被分解成相对 ego/effector pose 和 grasp state，并在共享 latent 中保留可迁移语义。
-- action token $a_t$ 是 $v_{t-1}\rightarrow v_t$ 的 causal variable，视频和 action 的时间戳已经可靠对齐。
-- 对不同 FPS 使用 absolute temporal modulation 后，模型可以在一个时间坐标中共享物理变化规律。
-- 结构化 JSON caption 能比自由 caption 更完整地表达主体、关系、事件和未来运动。
-- generator 的 denoising latent 足以承载视觉、音频和 action 的共同状态。
-
-### Hidden assumptions
-
-- Relative pose pseudo-action 足以代表真正影响环境的控制；低层 controller、接触力、动力学约束和 actuator latency 被视为下游问题。
-- 同一个世界状态到 visual/action future 的映射在不同 embodiment 间存在足够共享结构，domain-specific projection 只需处理接口差异。
-- Reasoner 与 Generator 的单向信息流足够支持 Physical AI；DM 生成过程中的中间未来不会反过来更新 AR reasoning。
-- 50-step generated video 的短窗口物理一致性能够外推到较长 rollout 或真实闭环。
-
-### Possible shortcuts or leakage
-
-- 结构化 prompt 中显式提供 duration、FPS、camera motion 和 scene schema，模型可能依赖 caption template 而非从媒体内容推断全部因素。
-- synthetic SDG 场景、VLM-generated caption、VLM judge 和 benchmark prompt 之间可能共享视觉/语言模式。
-- action domain identity 通过 projection、metadata 和数据分布暴露，模型可能先识别 domain，再使用 domain-specific shortcut。
-- PSNR、VLM judge 和 human binary questions 更容易测到短时视觉/语义一致性，不一定测到 action 后果的长期因果正确性。
-- leaderboard 中 prompt upsampling、negative prompt、CFG、采样步数和模型 post-training 的差异可能掩盖 backbone 本身的差异。
-
-## Independent Assessment
-
-- **Problem value：高。** 将理解、生成和 action 接口放进同一 Physical AI backbone，正面回应了数据复用、模型组合和适配成本问题。
-- **Novelty：中等偏高，系统整合强于单点算法新颖性。** MoT、flow matching、3D MRoPE、structured caption 和 action token 各有先例或近邻；论文的主要贡献是把它们组织成能扩展到多模态、多 domain、多个 inference mode 的完整 recipe。
-- **Technical soundness：总体合理。** token layout、attention mask、flow objective、action projection 和 FPS alignment 之间是自洽的；但“统一 backbone 带来收益”的因果归因仍不完整。
-- **Experimental strength：中等偏强。** 覆盖自动指标、human evaluation、transfer、FD/ID、policy 和 ablation；不足是大量结果依赖作者自建数据、内部模型、prompt rewrite、post-training 和带日期 leaderboard。
-- **Practicality：分层明显。** Nano 适合研究和部分 policy deployment；Super 适合高质量离线生成和多模态基础模型研究；高分辨率通用生成的 GPU、显存和 denoising 成本仍然很高。
-- **Likely failure modes：** 长时 rollout 累积误差、未见 embodiment 的 action calibration、接触/力学状态错误、生成视频与实际 action 后果不一致、VLM judge 对物理错误不敏感、跨域 action mixture interference、prompt schema shortcut 和 policy 的 closed-loop 安全失败。
-
-## Connections
-
-- [[Video/Wan2.1技术报告|Wan2.1 技术报告]]：Cosmos 3 的生成 VAE 采用 Wan2.2-TI2V-5B 路线；两者都体现“视频 VAE + flow/DiT + 数据/系统工程”对视频基础模型的决定性作用。
-- [[Robot/WAM/DreamZero_Technical_Report|DreamZero 技术报告]]：两者都把视频生成先验接到 video-action flow matching；DreamZero 更聚焦固定 embodiment 的 WAM policy，Cosmos 3 则把 action、audio、transfer 和 reasoner 一起纳入通用 backbone。
-- [[Robot/WAM/DreamerV4_技术报告|Dreamer 4 技术报告]]：Dreamer 4 有显式 reward/value、imagined rollout 和 offline RL；Cosmos 3 有 action-conditioned video/action generation，但尚未提供同等的策略优化闭环。
-- [[Robot/WAM/UniPi_技术总结|UniPi 技术总结]]：UniPi 先生成视频计划，再由 inverse dynamics 恢复 action；Cosmos 3 将 video、action、FD、ID、policy 统一为不同 denoising 配置。
-- [[Robot/WAM/ShadowDancer_论文总结|ShadowDancer]]：以 shadow pair 学习跨外观 dynamics latent，和 Cosmos 3 的全模态 token/MoT 形成对照。
-- [[Robot/WAM/WLA_reading_notes|WLA 论文阅读笔记]]：共同关注 world modeling、language reasoning 和 action synthesis 的组合，但 WLA 的 World Expert/Action Expert 分工与 Cosmos 3 的 AR/DM 双塔不同。
-- [[Robot/WAM/WorldVLA 论文综述(不建议读)|WorldVLA]]：可对照“视频预测是训练辅助目标”与 Cosmos 3 “视频/action 可在推理时共同生成”的差别。
-- [[VQVAE_综述|VQ-VAE 综述]]：补充理解视觉 latent、token 压缩和生成表示瓶颈；Cosmos 3 的视频 VAE 是连续 latent 路线。
-
-## Open Questions
-
-1. 在完全匹配数据、模型容量、训练 token、prompt 和 post-training 的条件下，MoT 双塔相对单塔/独立模型的真实增益是多少？
-2. action mid-training 的跨域收益是否能迁移到未见机器人、不同 control frequency、force/torque action 和接触丰富任务？
-3. Cosmos 3 能否在生成 action 后用内部 video future 进行候选筛选、value scoring 或 test-time planning，而不显著增加 latency？
-4. 物理一致性是否随 rollout horizon、生成 FPS、resolution 和 conditioning length 单调下降？模型能否输出 calibrated uncertainty？
-5. 结构化 caption、prompt upsampling 和 VLM judge 去掉后，视频/音频/策略性能分别下降多少？
-6. 共享 action latent 是否真的学习了 embodiment-invariant geometry，还是主要依靠 domain-specific projection 和数据共现？
-7. Cosmos3-Nano-Policy-DROID 在真实机器人上的成功率、失败恢复、安全约束和人类干预统计是否能在更大规模、跨实验室设置中复现？
-
-## Takeaway
-
-Cosmos 3 的核心经验可以压缩成一条工程判断：
-
-> **先用统一的 token/time/action 接口把理解、生成和控制数据放进同一 backbone，再用跨域 mid-training 学习可迁移先验；但只有加入 reward/value、闭环 rollout、uncertainty 和安全约束后，生成式 backbone 才可能成为可用于规划的真正 world model。**
-
-## 相关笔记
-
-- [[Video/Wan2.1技术报告|Wan2.1 技术报告]]：视频 VAE、Flow Matching、DiT 和大规模视频训练系统。
-- [[Robot/WAM/DreamZero_Technical_Report|DreamZero 技术报告]]：Wan 视频先验到 video-action policy 的直接路线。
-- [[Robot/WAM/DreamerV4_技术报告|Dreamer 4 技术报告]]：生成式 world model、imagined rollout 和 offline RL 的对照。
-- [[Robot/WAM/UniPi_技术总结|UniPi 技术总结]]：video-as-policy 与 inverse dynamics 路线。
-- [[Robot/WAM/WLA_reading_notes|WLA 论文阅读笔记]]：World-Language-Action 的统一建模与 test-time scaling。
-- [[VQVAE_综述|VQ-VAE 综述]]：latent compression 和视觉 tokenization 背景。
-
-## 来源边界
-
-- 标有“论文事实”的判断来自 `/home/mi/Downloads/cosmos3.pdf` 的正文、Figure、Table 或 Appendix，并尽量标注页码/表图号。
-- “分析推断”是基于论文证据的独立判断，不代表作者原话。
-- 论文中的 leaderboard、VLM judge、prompt upsampling、内部数据和 post-training 配置会影响结果；文中“最佳”“SOTA”均应理解为论文报告时、特定评测协议下的结果。
+**后续工作中的 Cosmos 3。** 仓库中两篇更晚的笔记把 Cosmos 3 当作对照。据 [[Robot/WAM/VPP2-paper-reading-notes|VPP2]] 笔记，在操作视频的语义指令遵循评测中，Cosmos3-64B 在人手和机器人视频上分别为 70% 和 78%，低于专门在操作事件上续训的 VPP2（80% 和 90%）。据 [[Robot/WAM/WALL-SS_论文阅读笔记|WALL-SS]] 笔记，在其自建的动作跟随指标上 Cosmos3-Nano 只有 0.044，WALL-SS 为 0.290。两项评测都由各自的作者设计，但方向一致：通用的全模态骨干在细粒度的动作可控性上，仍不如专门为此训练的模型。

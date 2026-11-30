@@ -4,7 +4,7 @@ type: paper_note
 topic: world_action_model
 status: draft
 importance: high
-updated: 2026-09-04
+updated: 2026-11-30
 tags:
   - world-model
   - world-action-model
@@ -18,755 +18,458 @@ tags:
 
 # WALL-SS：通过 Next-Scale Autoregression 扩展长时世界模型
 
-> 论文：**WALL-SS: Scaling Long-horizon World Models via Next-Scale Autoregression**
->
-> 版本：arXiv:2608.26239v1，2026-08-26；论文首页日期为 2026-08-28。
->
-> 原始文件：/home/mi/Downloads/WALL-SS Scaling Long-horizon World Models via Next-Scale Autoregression-with-annotations.pdf
->
-> 阅读日期：2026-09-04
+> **论文**：WALL-SS: Scaling Long-horizon World Models via Next-Scale Autoregression（arXiv 2026，技术报告）· [Paper](https://arxiv.org/abs/2608.26239) · [Code](https://github.com/X-Square-Robot/wall-ss) · [Project](http://x2robot.com/pages/ss)
+> **作者**：X Square Robot Team（核心贡献者 Maeve Zhang、Rain Sun、Xiang Wang、Cyril Zhang、Shalfun Li；通讯作者 Hao Wang）
+> **任务与设定**：双臂桌面操作的动作条件多视角视频世界模型，用于长时闭环策略评测，并附带一个直接控制真机的动作专家；本笔记依据 arXiv v1（2026-08-26）
+> **阅读日期**：2026-11-30
 
 ## 精简版
 
 ### 一句话结论
 
-WALL-SS 把机器人视频世界模型改写成“时间上逐 clip、clip 内逐尺度”的显式自回归过程，再用 scale-aligned action、受限的 time–scale KV memory、self-generated history 训练和 visual-token RL 解决动作漂移与长时误差；论文在 60 秒 rollout 和 600 组 sim–real 闭环配对上给出了少见的系统证据，但接触/插入阶段仍有明显乐观偏差，且模型规模、训练成本、私有数据量和具体 memory 配置没有披露。
+WALL-SS 想让视频世界模型替真机闭环评测机器人策略：它由粗到细逐级生成未来画面，让动作参与每一级，并用近细远粗的有界记忆和强化学习支撑一分钟滚动；在 600 组配对中它基本排对了策略，但在接触阶段偏乐观。
 
-### 核心方法
+### 来龙去脉
 
-1. **Action-grounded next-scale prediction：** 每个未来 clip 先预测 coarse visual codes，再逐尺度补 residual detail；与该 clip 对齐的 action 在所有尺度持续作为 causal prefix，而不是只作为一个全局 prompt。
-2. **Time–scale memory：** 初始观测作为固定 identity anchor；最近历史保留 fine KV，较远历史只读取预先保存的 coarse KV，并把每段视觉状态与产生它的 action history 配对，在固定预算内滚动提交和淘汰。
-3. **Scale-wise dream forcing：** 训练时混合 age-dependent corruption 与 detached self-generated suffix，始终预测 clean future，使模型学会从自己的不完美历史继续生成。
-4. **On-policy visual alignment：** 固定机器人 action，把自回归视觉生成器当作 policy；用 action-following 和 long-term consistency scorer 做 group-relative PPO/GRPO，并以 reference KL 与真实轨迹 AR replay 防止画面分布漂移。
-5. **共享状态的 action expert：** flow-matching action expert 从已提交的视觉 memory、proprioception 和任务指令预测动作；它与 visual model 共用 causal state，但 visual generator 不读取 action expert 的私有状态。
+这篇技术报告有两条相对独立的主线。主线一占全文主体：把视频世界模型做成能闭环评测机器人策略的长时模拟器。主线二是在同一个模型上加一个动作专家，直接控制真机。两条线共用模型，但问题、对照和证据各不相同，下面分别交代。
 
-![Figure 3：WALL-SS 总体架构](WALL-SS_论文阅读笔记-assets/figure-3-overall-framework.png)
+**主线一：能闭环评测策略的长时世界模型**
 
-**读图：** 左侧把多视角观测、按视角投影的 action chunk 和任务文本接入 next-scale AR Transformer；中间在 coarse→mid→fine 生成过程中读取 time–scale KV memory；右侧只对 visual generator 做 on-policy alignment。它不是“一个 RL policy 同时输出动作和视频”：RL 更新的是固定 action 条件下的视觉分布，action expert 是另一条共训分支。
+**问题。** 评测机器人策略的 checkpoint 通常要在真机上跑大量试验。如果一个视频世界模型能在给定初始画面、任务指令和一串动作时，生成忠实于这些动作、连续一分钟也不跑偏的多视角未来，就可以让同一个策略在模型里闭环运行，用来给 checkpoint 排序。
 
-### 关键结果
+**瓶颈。** 现有的动作条件视频世界模型多以片段为单位：把一段动作作为整体条件去噪出一个片段，再首尾相接。作者指出两个根因。其一，动作只是全局提示，而示范几乎都以成功结束，模型看场景和指令就能猜出结局，于是可以不读动作，让还没碰到的物体“吸”进夹爪。其二，模型只在真实历史上训练，滚动时却要接着自己生成的历史写，误差逐段累积，而记忆要么只留最近一段，要么随时长无限增长。
 
-- **Long-horizon 的主要瓶颈不只是记忆容量，而是训练时是否见过自己的错误历史。** Figure 9（p.18）中 full-history KV 的 60 秒 trajectory/state 指标略好于 bounded WALL-SS，但成本随时长增长；去掉 dream forcing 后，即使保留 long-range memory，trajectory error、boundary error 和 state consistency 仍持续恶化。WALL-SS 的价值更像质量—显存的 Pareto 折中，而不是绝对质量超过无限历史。
-- **Visual RL 的提升与 reward 定义高度对齐。** 从 supervised checkpoint 做 on-policy alignment 后，Action Following 从 0.264 提升到 0.290，Trajectory Accuracy 从 0.512 到 0.539，Boundary Error 从 0.118 降到 0.104；subject consistency 和 image quality 在评测噪声内不变（Sec. 6.4，p.19）。这支持 RL 修正自生成分布上的残余 dynamics error，但尚不能排除对两个 learned scorers 的过拟合。
-- **Simulator 在平均意义上可用于 policy ranking，但最危险的误差方向仍存在。** 600 个 generated–real 配对的 balanced accuracy 为 0.88，五个 checkpoint 的 within-task pairwise ranking accuracy 为 0.89；然而 332 个真实失败中有 45 个被模拟成成功，false-positive rate 为 0.136，且最大偏差集中在 contact/insertion transition（Figure 12–13、Table 3，p.20–21）。
-- **视觉 dynamics alignment 可以间接改善真实 action policy。** 使用 reward-aligned generator 的共享状态后，action expert 的真实机器人平均 Task Progress 从 64.6 提升到 69.1，尽管 action expert 本身没有接收 alignment reward gradient（Sec. 6.4，p.19–20）。这是很有价值的 representation-transfer 证据，但 action expert 经过了分别共训，不能解释为同一冻结 policy 的零成本提升。
+**洞察。** 作者的出发点是 next-scale 自回归：每一帧先生成很少几个粗粒度 token，再逐级补出细节。这个由粗到细的层级可以复用三次：让动作在每一级都按对应粒度注入，把生成时先算出的粗尺度状态直接当作旧片段的压缩记忆，再利用每个 token 的显式概率，把生成器当作策略用强化学习优化。
 
-### 主要限制
+**做法。** 三处复用落成三个设计，外加一份数据。动作被画成末端在各相机画面上的轨迹视频，每个画面 token 只能读到本片段、本尺度的动作；训练数据里加入策略失败、人工接管和回滚重做的记录，让“相同场景、不同动作、不同结局”真实出现。记忆保留初始画面作锚点，近期片段留细尺度、远期只留粗尺度，并在训练时故意喂入被污染的和模型自己生成的历史，让它学会接着不完美的历史生成。最后在动作固定的条件下多次采样未来，用两个学到的打分器评价“是否跟随动作”和“前后是否一致”，按组内相对得分更新生成器，同时用 KL 和真实数据回放保住画面；任务成败不进奖励，留给闭环评测独立检验。
 
-- 论文没有报告 WALL-SS 参数量、训练 GPU/时长、token/clip 分辨率、每个 scale 的配置、固定 KV budget、推理延迟，也没有披露 X2-Robot、UMI 和 intervention/recovery 数据量；难以复现或判断 bounded memory 的实际成本。
-- 60 秒证明的是 minute-long rollout，不是任意长、持续数小时的稳定世界状态；论文没有不确定性估计、错误检测或在线 real-observation correction。
-- Embodied Video Generation benchmark 来自作者自己的数据 mixture，只有 300 个任务；Action Following scorer、long-horizon scorer 和多数物理指标也是作者协议，缺少跨团队 benchmark 与 scorer robustness。
-- Action condition 依赖精确时间同步、相机内外参、机器人运动学和 end-effector 投影。它强约束几何轨迹，但没有直接编码接触力、摩擦、柔顺性或物体内部状态；这些恰好是 sim–real 偏差最大的区域。
-- 真机 policy 对比只报告 Task Progress 图和少量汇总数字，未完整披露每任务试验数、严格成功率、置信区间、各模型数据规模与训练预算。
+**证据。** 记忆消融最清楚：从图上看，滚动到 60 秒时，去掉在自生成历史上的训练，末端轨迹误差约为完整模型的 2.6 倍，只留最近片段约为 4 倍，而不压缩的全历史反而略好于完整模型（Fig. 9）。强化学习把动作跟随从 0.264 提到 0.290、片段衔接误差从 0.118 降到 0.104（§6.4）。系统层面，同一族外部策略的 5 个 checkpoint 在 6 个任务上分别在模型里和真机上各跑 20 次，共 600 对：模型保留了 89% 的两两排序，在 4 个任务上选中了真机上最好的 checkpoint（Table 3）。
+
+**边界。** 平均校准很好，却掩盖了一个危险方向：332 次真机失败中有 45 次在模型里被演成成功，偏差集中在接触与插入阶段，并在插入任务上导致选错 checkpoint（Fig. 12、Fig. 13）。我的理解是，两个打分器只检查机械臂是否按指令运动，并不检查物体是否真的被抓住，强化学习修不到这里。此外，闭环验证只用了同团队的一族策略，核心的分尺度动作注入和失败数据都没有消融。
+
+**主线二：读取世界模型状态的动作专家**
+
+**问题。** 同一个模型能否直接当策略用：读取最新的多视角观测、指令和本体状态，输出下一段动作，完成真实的双臂桌面任务。
+
+**瓶颈。** 论文没有为这条线单独分析现有策略卡在哪里。作者只在解释结果时提到两点：动作预测与未来生成共享同一份已提交的状态，有界记忆保留了已完成的步骤。
+
+**洞察。** 如果动作专家读取的正是世界模型已经提交的记忆，那么世界建模的训练，以及之后对视觉动力学的强化学习，都会塑造策略所用的表示。
+
+**做法。** 一个 flow matching 动作专家通过交叉注意力读取已提交的记忆、本体状态和指令，预测下一段动作，并与生成器在成对的示范上联合训练。它只读已提交的历史，看不到当前片段的画面；我的理解是，部署时它并不需要先想象未来。
+
+**证据。** 在 7 个桌面任务上，平均任务进度为 69.1，π0.5、DreamZero 和 LingBot-VA 分别为 49.6、44.1 和 34.0（Fig. 14）。只把生成器换成强化学习对齐后的版本，同样训练的动作专家从 64.6 升到 69.1（§6.4）。
+
+**边界。** 进度分对部分完成也给分，论文没有报告严格成功率、试验次数和误差，也没有交代对照的训练数据。套环任务上 π0.5 明显更高；又没有不与世界模型联合训练的对照，所以优势有多少来自世界建模、多少来自与部署平台一致的私有数据，无法区分。
+
+![Figure 3: WALL-SS overall framework](WALL-SS_论文阅读笔记-assets/figure-3-overall-framework.png)
+
+整体结构：动作按粗、中、细三档注入生成器，记忆近细远粗并始终保留初始画面，强化学习只更新视觉生成器；读图说明见第 3 章。
 
 ### Takeaway
 
-> WALL-SS 最值得保留的不是“AR 比 diffusion 更适合长视频”，而是一个三层分工：**结构化 memory 决定保留什么历史，self-history training 决定模型能否使用不完美历史，on-policy visual alignment 决定如何修正 rollout 分布上的残余错误。** 其中任何一层缺失，长时世界模型都可能在画面仍可看的情况下丢失 action、接触或持久状态。
+> 用世界模型评测策略时，平均校准和排序相关不足以说明它可信，必须单独看“真实失败被演成成功”的比例及其出现的阶段。WALL-SS 的这类错误集中在接触阶段，而它的动作奖励和轨迹指标都只约束机械臂怎样运动，不约束物体是否真的跟着动。
 
 ---
 
-## 完整版
+## 1. 背景与问题
 
-## Metadata
+主线一的任务是动作条件的机器人视频生成，也就是学一个“看得见的模拟器”。给定一组同步的初始多视角观测 $O_0$、一条任务指令 $T_g$ 和一串事先规定的动作块（action chunk）$A_{1:C}$，模型要逐段生成这些动作造成的多视角未来 $\hat V_1,\dots,\hat V_C$（§3.1）。相机是一个头部相机加两个腕部相机（§6.3）。动作统一表示为左右两个末端执行器的位姿加夹爪开度（§4.3）。训练监督来自带同步动作的真实机器人视频，目标是生成画面 token 的似然；所有数据都处理成 10 FPS 的片段（Fig. 4）。
 
-- **Authors / organization:** X Square Robot Team；PDF metadata 列出 Maeve Zhang、Rain Sun、Xiang Wang、Cyril Zhang 等作者。
-- **Venue / year:** Technical report，arXiv 2026。
-- **Paper:** [WALL-SS: Scaling Long-horizon World Models via Next-Scale Autoregression](https://arxiv.org/abs/2608.26239)
-- **Code:** [X-Square-Robot/wall-ss](https://github.com/X-Square-Robot/wall-ss)
-- **Project page:** [WALL-SS project page](http://x2robot.com/pages/ss)
-- **Task and setting:** 多视角、语言与 action 条件下的机器人视觉未来生成；支持 60 秒 streaming rollout、外部 policy 的 sim–real 闭环评估，以及共训 action expert 的真实机器人控制。
-- **Initialization:** visual generator 从 InfinityStar 初始化，video VAE 冻结。
-- **Reading source:** /home/mi/Downloads/WALL-SS Scaling Long-horizon World Models via Next-Scale Autoregression-with-annotations.pdf
-- **Reading date:** 2026-09-04
-- **Source boundary:** “论文事实”来自该 PDF 正文、公式、Figure 和 Table；“分析推断”与“待验证”用于标出证据边界，不代表作者已完成验证。
+作者希望这个模型能服务规划、数据生成、策略评测和策略学习，这些用途都需要一个能回答“如果这样动，世界会怎样”的预测器（§1）。论文在系统层面检验的是闭环策略评测：一个冻结的外部策略读取模型生成的最新画面，输出下一段动作，模型再接着生成，初始化之后不再注入任何真实观测或动作（§5.3）。如果同一个策略在模型里和在真机上的成功率、checkpoint 排序都一致，就可以用模型筛选 checkpoint，少做真机试验。这要求模型同时做到三件事：未来真正由输入的动作决定，包括失败的动作；连续生成一分钟也不漂移；记忆不随时长无限增长。
 
-## One-sentence Verdict
+评价分三层。第一层是短片段的生成质量，沿用 WorldArena 的协议（§6.1）。WorldArena 是一个评测具身世界模型的公开基准，指标覆盖画面质量、运动质量、时间与语义一致性，以及物理和条件保真度。其中与动作最相关的是两项：Action Following 衡量从同一画面出发、给不同动作时生成的未来能否区分开，也就是模型对动作是否敏感；Trajectory Accuracy 衡量生成视频里机械臂实际走出的轨迹与参考轨迹的时空吻合程度（§6.2）。第二层是长时诊断，在 60 秒的滚动中分别测末端轨迹误差、片段衔接处的跳变，以及机器人、物体和接触状态的保持程度（§6.3）。第三层是闭环一致性：同一策略在模型里和真机上的成功率是否校准，checkpoint 排序是否一致（§6.5）。
 
-> WALL-SS 用 next-scale AR 的同一 coarse-to-fine hierarchy 同时组织未来生成和历史记忆，并利用显式 token likelihood 对自生成视觉轨迹做 RL alignment；它是少数把 60 秒 action-conditioned rollout、bounded memory 和真实 policy-evaluation calibration 放在同一系统中验证的工作，但其有效性仍明显依赖私有数据、精确 action projection 和 learned fidelity scorer，尚不能作为安全的真实环境替代品。
+后文反复用到 next-scale 自回归，这里先解释它。图像生成模型 VAR 把一张图表示成从粗到细的一串 token 图：第一级只有很少几个 token，描述整体布局；之后每一级分辨率更高，预测的是真实图像与前面各级累加重建之间的残差（§2.2、§3.2）。同一级的 token 并行预测，各级之间按从粗到细的顺序自回归。InfinityStar 把这个范式扩展到视频：时间上一段一段地自回归，每一段内部再由粗到细细化（§2.2）。WALL-SS 的视觉生成器就从 InfinityStar 初始化，所以它有两条自回归轴：时间轴上按片段，片段内按尺度（§3.1）。
 
-## Key Figures
+另外两个背景概念与长时滚动有关。因果 Transformer 生成新 token 时，会把之前所有 token 的键和值缓存起来供注意力读取，这份缓存叫 KV cache；它就是模型的记忆，大小随已生成的 token 数线性增长。自回归模型通常用教师强制（teacher forcing）训练，每一步都以真实历史为条件；推理时历史却是模型自己生成的，两者分布不一致，叫作暴露偏差（exposure bias）。小误差一旦进入历史，后续预测就建立在训练时没见过的上下文上，误差会越滚越大（§2.3）。
 
-### Figure 3：总体架构与更新边界
+实验中的对照分两组。生成质量的对照是几个视频生成模型：InfinityStar 本身，开源视频扩散模型 Wan2.1-1.3B、Wan2.2-14B 和 CogVideoX-5B，以及 NVIDIA 的世界模型 Cosmos3-Nano（Table 1）。Cosmos3-Nano 属于 [[Video/Cosmos3技术报告|Cosmos 3]] 系列。真机控制的对照是三个机器人策略：Physical Intelligence 的视觉—语言—动作模型 [[Robot/VLA/PI/Pi_0.5综述|π0.5]]，以及两个把视频表示与动作预测结合的策略 LingBot-VA 和 [[Robot/WAM/DreamZero_Technical_Report|DreamZero]]（§6.6）。
 
-![Figure 3：WALL-SS 总体架构](WALL-SS_论文阅读笔记-assets/figure-3-overall-framework.png)
+主线二的任务是真机控制。同一个模型加上一个动作专家后，输入是最新的多视角观测、任务指令和本体感知，也就是机器人自身关节与末端的实测状态；输出是下一段可执行的动作块（§6.6）。评价指标是 Task Progress，一个 0–100 的分项打分，完成有意义的中间步骤也给分（§6.6）。
 
-**读图：** coarse→mid→fine 是同一个未来 clip 内的 scale-wise AR；clip 完成后才把 synchronized multi-view KV 提交到 memory。右侧 evaluator 对多条 fresh visual rollouts 打分，通过 PPO/GRPO 更新 visual generator，并以 reference KL 和 AR replay 约束。
+## 2. 现有方法为什么不够
 
-**证据边界：** 这是信息流图，不证明三个模块各自必要。尤其 action expert 没有画在主图中，不能从图中推出 video/action 是同一输出 head。
+主线一最直接的基线，是动作条件的视频扩散世界模型。它们沿用视频扩散模型的结构：给定历史画面和一段动作，通过迭代去噪生成一个未来片段；要更长的视频，就以上一段的结尾为条件，片段接片段地生成（Fig. 2b）。以与帧对齐的机器人轨迹为条件生成视频的 IRASim，以及支持动作条件递归滚动的 Cosmos，都是这条路线上的例子（§2.1、§2.2）。作者认为，这类模型的预测仍以单个片段为组织单位，这在两处埋下了问题（§1）。
 
-### Figure 4：数据与 calibration-aware routing
+第一处是动作可以被忽略。动作只作为一个整体条件进入片段的生成，而强大的视觉先验本身就能生成合理的未来；当动作与场景、指令高度相关时，模型不读动作也能把画面生成得很像（§3.2）。训练数据加剧了这一点：示范通常从正常的初始状态出发，做接近标准的动作，成功之后才被保存（§4.2）。如果训练集中几乎每次夹爪闭合之后物体都被提起，模型就会学到“夹爪闭合意味着物体被抓住”这条捷径，即使画面中夹爪与物体之间还有缝隙，也让物体像被磁铁吸住一样进入夹爪（§4.2）。对策略评测来说，这是最坏的错误：失败的动作被演成成功。按 §4.2 的逻辑，这不能靠加数据解决，因为更多成功示范只会强化“场景加指令即可推出结局”的相关性；要让模型真正读动作，数据里必须出现“相同场景、不同动作、不同结局”的对照，结构上也要让动作参与构造未来的每一步。
 
-![Figure 4：训练数据构成与清洗路由](WALL-SS_论文阅读笔记-assets/figure-4-data-curation.png)
+第二处是长时滚动。每个生成的片段都会成为下一段的上下文，小误差随之累积；误差不只让画面变糊，还会让模型弄混持久的世界状态、物体身份、交互结果和造成它们的动作历史（§1）。根源有两层。一是暴露偏差：模型只在真实历史上训练过，没见过自己的错误历史（§2.3）。二是记忆的两难：只保留最近一个片段，会丢掉持久状态；保留全部 token，记忆和注意力开销随滚动时长增长（§3.3）。加长上下文只能缓解后者，解决不了前者。
 
-**读图：** Public Robot、私有 X2-Robot、robot-free UMI 和 intervention/recovery data 先做视频完整性、时间对齐、标定/运动学与 outcome-aware 过滤；有可靠 action geometry 的样本进入 action-conditioned pool，只有 RGB 可靠的样本仍保留为 video-only supervision。
+这些问题各自都有前人的局部解法。长视频生成中，StreamingT2V 保留一个外观锚点，FramePack 压缩较早的帧，LongLive 把局部窗口与固定保留的少数帧结合；它们的共同做法是让近期运动保持高精度、远期外观降低精度（§2.3）。针对暴露偏差，Diffusion Forcing 用独立加噪的真实历史训练，Self-Forcing 一类方法直接在自己生成的历史上训练（§2.3）。用奖励微调生成器也有先例：DDPO 和 Diffusion-DPO 能对扩散模型做强化学习或偏好优化，RLVR-World 等工作对世界模型做了奖励后训练（§2.2）。作者认为，自回归模型的显式序列概率和逐 token 对数概率让强化学习的接口更自然（§1）；但这只是更方便，不是扩散模型做不到。
 
-**为什么重要：** 这种 modality-available routing 避免把错位 action 强行作为条件。它同时提醒我们：论文的 action controllability 并非只来自模型结构，还来自严格标定、动作投影和目标平台私有数据。
+所以作者要找的不是又一个独立模块，而是一个统一的生成形式，让动作条件、记忆和奖励优化挂在同一个生成过程上（§1）。
 
-### Figure 9：memory 与 dream forcing 消融
+主线二的瓶颈，论文没有专门分析。作者只在解释真机结果时提到两点：WALL-SS 的动作预测与未来生成共享同一份已提交的因果状态，动作目标可以直接塑造世界模型的表示；按顺序完成的任务需要记住已完成的子目标，有界记忆保存了这部分历史（§6.6）。这是对自身结果的解释，不是对基线缺陷的诊断。DreamZero 和 LingBot-VA 同样把视频与动作耦合在一起，它们为什么在这些任务上落后，论文没有分析。
 
-![Figure 9：60 秒 rollout 中的 memory 消融](WALL-SS_论文阅读笔记-assets/figure-9-memory-ablation.png)
+## 3. 核心洞察与整体思路
 
-**读图：** recent-clip only 最快丢失 trajectory、跨 clip 连续性和持久状态；保留 memory 但移除 dream forcing 仍显著退化；bounded WALL-SS 接近 full-history KV，但后者在三个指标上略占优势。
+作者的洞察是：next-scale 自回归由粗到细的层级，可以同时承担三份工作（§1、§3.1）。
 
-**证据边界：** 图中纵轴经过 normalization，没有给出 raw physical error、显存、attention FLOPs 或 error bar。它支持三种配置的相对趋势，但不能量化“用多少显存换多少绝对误差”。
+- 第一，动作可以在每一级生成里按匹配的粒度注入。粗尺度决定布局和大体运动时读粗粒度的动作，细尺度补充局部细节时读细粒度的动作，动作因此参与构造未来的每一个决策，而不是只作为一个全局提示（§3.2）。
+- 第二，生成时先算出的粗尺度状态，天然就是旧片段的压缩记忆。由粗到细生成时，一个片段的粗尺度 KV 先于细尺度算出；近期片段保留到细尺度、远期片段只保留粗尺度，就得到近细远粗的有界记忆，既不需要额外的记忆编码器，也不需要在像素空间压缩（§3.3）。
+- 第三，自回归模型对每个视觉 token 给出显式概率，因此可以把生成器本身当作一个随机策略，用策略梯度直接优化它在自己的滚动上的表现（§3.5）。
 
-### Figure 12：sim–real calibration 与 policy ranking
+相对动作条件视频扩散世界模型，WALL-SS 把迭代去噪的片段生成器换成了从 InfinityStar 初始化的 next-scale 自回归 Transformer，视频 VAE 冻结不动（§5.1）。在此之上增加了五样东西：把动作渲染到画面上、按尺度注入的条件通路，近细远粗的时间—尺度记忆，在不完美历史上训练的 dream forcing，对视觉生成器的强化学习对齐，以及一个读取同一份记忆的动作专家（§3）。前四样服务主线一，最后一样是主线二。
 
-![Figure 12：sim–real 成功率校准与 checkpoint 排名](WALL-SS_论文阅读笔记-assets/figure-12-sim-real-calibration.png)
+下图是整体结构。读图时关注三点：动作块被切成粗、中、细三档，与生成器的三档尺度对应；记忆中近期片段保留的 token 多、远期少，并始终保留初始观测；右侧的强化学习只更新视觉生成器。
 
-**读图：** 左图比较 30 个 task–checkpoint cell 的 generated/real success rate，拟合斜率为 0.844、相关系数为 0.926；右图显示六个任务内五个 policy checkpoint 的相对排序。作者没有用跨任务绝对难度直接排名，而是在同一任务内比较 checkpoint，这一点比只报总相关系数更可靠。
+![Figure 3: WALL-SS overall framework](WALL-SS_论文阅读笔记-assets/figure-3-overall-framework.png)
 
-**证据边界：** 每个 cell 只有 20 次试验，弱 checkpoint 略被高估；相关性高不等于失败方向安全，因此必须结合 Figure 13 的 false-positive 分析。
+**读图：** 左上，初始多视角观测 $O_0$ 经冻结的视频 VAE 编码成 token。左中，机器人动作块经逐视角的因果编码和片段—尺度对齐，得到 coarse、mid、fine 三档动作条件；左下是任务文本前缀 $g$。中上，next-scale AR Transformer 由粗到细生成下一个片段，解码后得到 $\hat V_c$。中下的 Time–Scale KV Memory 中，视觉 K/V 与动作 K/V 成对保存；锚点 $O_0$ 固定，其余记录随 aging 从 Recent/Fine 移向 Distant/Coarse，最后一次被读取后淘汰。右下，同一条件下采样 $K$ 条未来，评估器打分后用组相对的 PPO 更新生成器，并以 reference KL 和 AR replay 约束，细节见 4.5 节。图中没有画出动作专家，它在 4.6 节介绍。这是结构示意图，不能说明各模块有效。
 
-### Figure 13：平均校准掩盖了 contact/insertion 乐观偏差
+第 4 章沿数据流展开，每一节回答上一节留下的问题：4.1 节说明动作怎样进入每一级生成；4.2 节说明为什么只有结构还不够，需要失败与接管数据；4.3 节说明怎样在固定预算内保留历史；4.4 节说明模型怎样学会接着自己不完美的历史生成；4.5 节说明怎样在模型自己的滚动上修正残余漂移；4.6 节是主线二的动作专家；4.7 节汇总训练与推理流程。
 
-![Figure 13：闭环 outcome 与 subtask transition 偏差](WALL-SS_论文阅读笔记-assets/figure-13-outcome-bias.png)
+## 4. 方法：每一步为什么这样设计
 
-**读图：** 600 个配对中有 527 个最终 outcome 一致；45 个真实失败被模拟为成功。分阶段看，grasp 基本校准，transport/alignment 略乐观，contact/insert 的边际 bias 达 +0.08；Insertion 的关键 transition bias 达 +0.12。
+### 4.1 动作接入：让动作参与每一级生成
 
-**为什么值得保留：** 这正是“平均 calibration 看起来很好，但模型会在最需要安全审计的接触阶段过度乐观”的反例。把该 simulator 用作 checkpoint 筛选器时，false success 比 false failure 更危险。
+第 2 章的第一个根因是动作只作为全局提示，可以被忽略。WALL-SS 的回应是让动作出现在构造未来的每一步里。先看生成器本身：每个片段由粗到细生成，每一级预测相对前面各级累加重建的残差视觉码（§3.2）。三个相机之间不排先后：一个残差式的跨视角适配器只在同一时刻、因果上已可见的视觉状态之间交换信息，让所有视角共同约束同一次状态转移（§3.2）。
 
-## Problem and Baseline
+动作要和画面逐像素对齐，作者先把它画出来。不同来源的动作先统一成末端表示，即左右手腕的位姿加归一化的夹爪开度；再用相机外参和按画面缩放裁剪调整过的内参，把末端关键点投影到图像平面，$\tilde u=K_h T_{h\leftarrow e}\tilde x_e$，落在相机背后或无效的点被屏蔽（§4.3、Eq. 11）。投影后的轨迹被渲染成一段动作视频：每帧画出末端中心和局部坐标轴，颜色区分左右臂并编码夹爪状态，标记大小反映相对深度（§4.3）。低维的控制流由此变成与 RGB 共享时间戳、空间变换和张量布局的条件，冻结的视频 VAE 把它和 RGB 一起编码成对齐的潜变量（§4.3）。渲染按相机分别进行，只用规定的动作和标定参数，从不读取未来的实测数据或目标视频（§3.2）。
 
-### Problem
+动作视频再由一个共享的因果编码器连续处理，按与 RGB 相同的片段区间切开，并在保留的若干个动作尺度上投影，得到片段 $c$ 在动作尺度 $j$ 上的条件 $X^A_{c,j}$（§3.2）。生成第 $\ell$ 级视觉 token 时，函数 $\kappa(\ell)$ 选出不超过 $\ell$ 的最细动作尺度。动作 token 作为条件前缀放进同一个 Transformer 序列，注意力掩码是块对角的：位于片段 $c$、尺度 $\ell$、视角 $v$ 的查询只能读取文本和 $(c,\kappa(\ell),v)$ 这一块动作，其他视角、相邻片段和未来的动作都被遮住（§3.2）。初始观测作为身份锚点单独编码，不带任何动作。
 
-机器人 world model 若只预测一个固定长度 future clip，会遇到四个接口限制：
-
-1. action 与具体 state transition 的时间对应关系可能被弱化成全局条件；
-2. 输出 horizon 固定，不易持续追加；
-3. 历史上下文要么只保留最近 clip、丢失持久状态，要么全部保留、成本随时长增长；
-4. diffusion/flow generator 的 endpoint likelihood 不易直接用于普通 policy-gradient 更新。
-
-WALL-SS 希望统一表示以下序列：
+训练目标是按推理时同样的因果顺序计算的均衡负对数似然：
 
 $$
-(O_0,g), A_1,V_1,A_2,V_2,\ldots,A_C,V_C,
+\mathcal L_{\mathrm{AR}}=-\mathbb E_{\mathcal D}\,\mathbb E_{(c,\ell,r)\sim\mathrm{Bal}}\left[\frac{1}{N_{c,\ell,r}}\log p_\theta\!\left(Z_{c,\ell,r}\mid Z_{c,\prec(\ell,r)},\ \mathcal M_c,\ X^A_{c,\kappa(\ell)},\ T_g\right)\right]
 $$
 
-其中 $O_0$ 是初始多视角观测，$g$ 是任务文本，$A_c$ 是第 $c$ 个 action chunk，$V_c$ 是其视觉后果。关键因果顺序是：
+$Z_{c,\ell,r}$ 是片段 $c$ 第 $\ell$ 级的视觉 token，$r$ 是同一级内的残差重复序号；$Z_{c,\prec(\ell,r)}$ 是同一片段中在它之前生成的各级，$\mathcal M_c$ 是 4.3 节的历史记忆，$X^A_{c,\kappa(\ell)}$ 是与该级匹配的动作（Eq. 1）。$N_{c,\ell,r}$ 是屏蔽缺失相机后的有效 token 数，Bal 对片段、尺度和残差重复均匀加权，所以每一级在损失中的权重相同，token 多的细尺度不会主导。没有可靠动作的样本，动作条件置空，只训练视觉似然。
+
+按作者的说法，动作在由粗到细的每一级都可见，生成就不能只靠场景先验（§1、§3.2）；块对角掩码则保证每个画面 token 只读到本片段、本视角的动作。这个设计带来两个隐含假设。第一，动作通道完全依赖一条有效的标定链：时间同步、相机内外参和机器人运动学缺一样，就构造不出动作视频（§4.3）。第二，动作只描述末端位姿和夹爪开度，接触力、摩擦和柔顺性都不在条件里，接触时物体怎样反应只能由模型从画面中推断。论文也没有把分尺度注入与更简单的接法对比，例如一个全局动作 token，这个设计本身的作用没有被单独验证。这些后果见第 5、6 章。
+
+### 4.2 数据：让“相同场景、不同动作、不同结局”出现在训练中
+
+结构上让动作可见，还不能保证模型真的用它，因为示范数据几乎都以成功结束，模型看场景和指令就能猜出结局。WALL-SS 的训练数据因此由三部分组成，各补一个缺口（§4）。
+
+公开机器人数据提供广度。主要来源是 AgiBotWorld-Beta 的完整发布，作者报告其中有 100 多台机器人在 100 多个真实场景中采集的 1,003,672 条轨迹，处理后得到来自 165,560 个源视频的 987,508 个带描述片段；ManipArena 补充了偏推理和接触密集的真机任务（§4.1）。私有的 X2-Robot 示范在部署平台的观测几何下采集，用来缩小机器人形态和相机域的差距（§4.1）。手持夹爪数据仿照通用操作接口（Universal Manipulation Interface，UMI）的做法，由人手持便携夹爪采集，不占用机器人就能扩大手—物交互的覆盖；标定完整时，其运动被转换成与机器人相同的末端表示（§4.1）。私有数据、手持夹爪数据和下面的介入数据各有多少、如何混合，论文都没有报告。
+
+第三部分是策略介入与失败恢复数据，专门针对“磁吸抓取”这类捷径（§4.2）。它有两种采集方式。即时介入是操作员一发现策略出错或出现危险趋势，就从当前状态接管，记录的是部署中的策略真正会到达的状态。回滚重做是先保留出错的那段执行，再把系统带回出错前附近的状态，由操作员执行纠正动作；同一份记录里因此有两条分支，场景、任务和机器人状态大致相同，动作和结局不同（§4.2）。面对这样的两条分支，模型无法用场景或指令解释两种未来的差别，只能依靠腕部运动、接触几何和夹爪时机的差异。作者希望这类数据教会模型三件事：意图不等于物理效果，夹爪没碰到物体就闭合，物体应当原地不动；失败会改变之后的动力学；纠正本身是有结构的行为，包括后撤、重新对准和重新抓取（§4.2）。
+
+物理回滚并不能精确复现物体位姿、接触状态和柔顺性，所以作者把两条分支当作局部匹配的介入样本，而不是严格的反事实（§4.2）。要保留失败，数据清洗就必须区分两类异常：漏抓、掉落、碰撞、重试和回滚是真实的物理转移，予以保留；损坏的视频、时间戳错误、无效的机器人状态和标定漂移是采集错误，予以剔除或降级（§4.2、§4.3）。
+
+降级的去处来自按可用模态监督的原则：每个样本只监督它能可靠提供的模态（§4）。记 $m_i^{\mathrm{cal}}\in\{0,1\}$ 为样本 $i$ 是否通过时间戳、相机内参、外参和运动学检查，数据被分成动作条件池 $\mathcal D_{\mathrm{ac}}=\{(v_i,a_i,l_i):m_i^{\mathrm{cal}}=1\}$ 和纯视频池 $\mathcal D_{\mathrm{vid}}=\{(v_i,l_i):m_i^{\mathrm{cal}}=0\}$，$v$、$a$、$l$ 分别是视频、动作和语言（Eq. 10）。两个池都训练视频预测，只有前者提供动作条件；画面有效但动作同步或投影失败的样本也降到纯视频池，而不是带着错位的动作参与训练（§4.3）。所有数据统一为 10 FPS、按任务或子任务边界切分的语义片段（Fig. 4）。
+
+下图汇总这条数据管线。读图时关注右侧两个池的分工，以及渲染出的动作视频是什么样子。
+
+![Figure 4: data composition and curation](WALL-SS_论文阅读笔记-assets/figure-4-data-curation.png)
+
+**读图：** 左侧是四类来源，介入与恢复数据一格画出了“策略执行 → 出现错误 → 回滚对齐 → 人工接管 → 纠正后的未来”的流程。中间依次做视频完整性、时间对齐、标定与运动学、按结局区分的过滤四项检查，统一成语义片段后按可靠模态分流。右上的动作条件池中，每个头部画面旁边是对应的图像对齐动作，即渲染出的末端坐标轴；右下的纯视频池只用于视频生成。这是流程示意图，不能说明各部分数据的贡献。
+
+这部分设计的问题在证据：论文没有任何去掉介入数据的消融，也没有报告它的规模，它对动作保真和反事实能力的贡献只是作者的解释（§6.2）。
+
+### 4.3 时间—尺度记忆：在固定预算内保留历史
+
+单个片段的动作保真有了结构和数据两方面的设计，接下来是长时滚动。第 2 章的第二个根因包含记忆的两难：只留最近一个片段会丢掉持久状态，全部保留则开销随时长增长（§3.3）。WALL-SS 把 next-scale 层级倒过来用在时间上：越近的片段保留越细的因果状态，越远的保留越粗的（§3.3）。这些状态就是生成时本来就要算的 KV，不需要单独的记忆编码器。
+
+具体地，生成片段 $u$ 时，模型在若干个保留的尺度边界 $s\in\mathcal S_M$ 上，把“预测该级之前”的同步因果状态 $H^{\mathrm{pre}}_{u,s}$ 保存下来；$s$ 越大，包含的由粗到细前缀越长、越精细（§3.3）。每个状态都和同一时间段的动作条件 $\mathsf A_u$ 配成一条记录。生成片段 $c$ 之前，模型这样组装记忆：
 
 $$
-\text{committed history}
-\rightarrow A_c
-\rightarrow V_c
-\rightarrow \text{memory commit}.
+B_{u,s}=\big(H^{\mathrm{pre}}_{u,s},\ \mathsf A_u\big),\qquad
+\mathcal M_c=\{H_{\mathrm{anc}}\}\cup\big\{B_{c-\delta,\,s(\delta)}\ \big|\ \delta\in\mathcal D_c\big\},\qquad
+\mathcal D_c=\{1,\dots,\min(W_M,\,c-1)\}
 $$
 
-### Baseline formulations
+并要求 $\delta_1<\delta_2\Rightarrow s(\delta_1)\ge s(\delta_2)$（Eq. 2）。这里 $\delta$ 是片段的年龄，$W_M$ 是固定的保留窗口，$s(\delta)$ 是单调不增的年龄—尺度表：年龄越大，读取的边界越粗。论文强调，老化只改变读取哪个预先算好的边界，从不在线转换 KV 状态（§3.3）。我的理解是，因为粗尺度先于细尺度生成，一条粗记录就是该片段 KV 缓存的一个前缀，老化相当于改读更短的前缀。
 
-论文 Figure 2 区分三种生成接口：
+记忆里有三类内容。身份锚点 $H_{\mathrm{anc}}$ 只由初始观测 $O_0$ 得到，用来稳定物体身份和全局布局；它不含任何动作，也不代表当前的动态状态（§3.3）。滚动记录承载中间状态，每条视觉记录都和产生它的动作配对，让记住的状态始终与“怎样到达这里”相连（§1、§3.3）。每条记录在最后一次按计划被读取后淘汰，所以常驻记忆有上界 $\sup_c \mathrm{mem}(\mathcal R^{\mathrm{mat}}_c)\le B_{\mathrm{KV}}$，与已完成的片段数无关（Eq. 3）。
 
-| Formulation | 条件与输出 | 主要边界 |
+流式滚动按固定的状态机推进。生成片段 $c$ 之前组装 $\mathcal M_c$ 并编码当前动作块，所有视角由粗到细生成；只有整个多视角片段生成完毕，它的状态才被提交为持久记忆；随后记录老化、截断点更新、过期记录淘汰，再进入片段 $c+1$（§3.3）。
+
+这套记忆隐含两个假设。第一，窗口 $W_M$ 之外的片段整体丢弃，只剩初始锚点，所以它假设对未来有用的历史要么还在窗口内，要么在初始画面里就能看到。第二，远期片段只留粗尺度，所以它假设物体在哪、哪个子目标已完成这类任务状态在粗尺度上就能保留，旧片段的细节不会在之后的接触中重新变得重要；年龄—尺度表又是固定的，不随任务快慢或接触事件调整。$W_M$、$\mathcal S_M$、年龄—尺度表和预算 $B_{\mathrm{KV}}$ 的取值论文都没有报告，所以无法换算出模型能记住多少秒。这两个假设的后果见第 6 章。
+
+### 4.4 Dream forcing：学会接着自己不完美的历史生成
+
+记忆让历史留了下来，但推理时记忆里装的是模型自己生成的片段，而到目前为止的训练只用过真实历史。这正是暴露偏差：干净的教师强制训练，从不让模型看到递归滚动中积累进记忆的错误（§3.3）。WALL-SS 的 dream forcing 在训练中加入两种不完美的历史，但监督目标始终是干净的真实未来。
+
+第一种是按年龄污染：对记忆施加与记录年龄有关的扰动，得到 $\widetilde{\mathcal M}_c\sim\mathcal C_{\mathrm{age}}(\mathcal M_c)$，用它替换 $\mathcal M_c$ 计算同样的似然，记为 $\mathcal L_{\mathrm{cor}}$。第二种是自生成后缀：一个滞后的流式模型 $\bar\theta$ 从真实记忆出发、按真实动作先生成 $d$ 个片段，这些片段按推理时同样的方式写入记忆，然后要求当前模型预测第 $c+d$ 个片段的真实内容：
+
+$$
+\hat Z_{c:c+d-1}\sim p^{\mathrm{stream}}_{\bar\theta}\big(\cdot\mid\mathcal M_c,\,X^A_{c:c+d-1},\,T_g\big),\qquad
+\mathcal L_{\mathrm{self}}=-\log p_\theta\Big(Z^{\mathrm{gt}}_{c+d}\ \Big|\ \mathrm{sg}\big[\,\mathcal U^{(d)}(\mathcal M_c,\hat Z_{c:c+d-1},X^A_{c:c+d-1})\big],\ X^A_{c+d},\ T_g\Big)
+$$
+
+$\mathcal U^{(d)}$ 是连续 $d$ 次记忆更新，$\mathrm{sg}$ 表示截断梯度，所以监督信号不会穿过自生成的历史反传（Eq. 4）。总目标为 $\mathcal L_{\mathrm{long}}=\mathcal L_{\mathrm{AR}}+\lambda_{\mathrm{cor}}\mathcal L_{\mathrm{cor}}+\lambda_{\mathrm{self}}\mathcal L_{\mathrm{self}}$（Eq. 5）。
+
+三个分支预测的都是同一个干净的未来，只改变因果历史的质量，所以 dream forcing 是有监督的暴露偏差训练，而不是奖励优化（§3.3）。它把两类已有做法放在了一起：按年龄污染接近 Diffusion Forcing 用加噪真实历史训练的思路，自生成后缀接近 Self-Forcing 一类在自身滚动上训练的思路（§2.3）。论文没有分别消融这两个分支，$d$ 和两个权重的取值也没有报告。
+
+我的判断：自生成分支隐含一个假设，即自生成历史与真实历史的差别都是需要纠正的误差。当差别其实是一种合理的不同结局时，例如滞后模型生成了一次漏抓，而真实数据的下一段是成功提起，这个目标就会教模型不顾自己的历史、把结局拉回真实轨迹。示范数据以成功为主（§4.2），这种拉回多半是拉向成功，它可能是 5.4 节接触阶段偏乐观的原因之一，但论文没有相关实验。
+
+### 4.5 视觉动力学对齐：在模型自己的滚动上修正残余漂移
+
+dream forcing 仍是逐片段的似然监督：它告诉模型“给定这段历史，真实的下一段是什么”，却不评价模型自己采样出的一整条未来。滚动中残留的动作漂移和片段衔接处的不连续，只有在模型自己的采样分布上才会暴露。所以 WALL-SS 在监督训练之后，用强化学习直接优化生成器在自己滚动上的表现（§3.5）。被优化的是视觉生成器，不是机器人控制器：动作始终是固定条件，优化只是在这些动作下重新分配不同视觉未来的概率（§3.5）。
+
+把生成器看成策略的方式是这样的。第 $n$ 个视觉 token 的决策状态 $\xi_n$ 包含已生成的离散前缀、各种条件、掩码和记忆地址，一个固定的采样变换 $\mathcal S_\eta$ 把模型分布变成策略 $\pi^V_\theta(\cdot\mid\xi_n)=\mathcal S_\eta[p_\theta(\cdot\mid\xi_n)]$（§3.5）。对每组输入 $x=(O_0,A_{1:C},g)$，一个刚冻结的行为模型采样 $K\ge2$ 条视觉滚动，解码后打分。同组样本的动作完全相同，所以这里的 on-policy 只指视觉生成策略（§3.5）。
+
+奖励来自两个预先训练、然后冻结的打分器。$R_{\mathrm{act}}$ 衡量每次片段转移与规定动作是否一致，训练时以匹配的动作为正样本，以时间平移、反转或取自其他轨迹的动作为负样本；$R_{\mathrm{long}}$ 衡量一个滚动窗口内的状态、衔接和跨视角一致性，以真实的连续窗口为正样本，以拼接、漂移或视角不同步的序列为负样本（§5.2）。第 $i$ 条滚动在片段 $c$ 的奖励为
+
+$$
+r_{i,c}=\lambda_{\mathrm{act}}R_{\mathrm{act}}\big(\hat V^i_{c-1:c},A_c\big)+\lambda_{\mathrm{long}}R_{\mathrm{long}}\big(O_0,\hat V^i_{b_c-1:c},\mathbf A_{b_c:c}\big),\qquad b_c=\max(1,\,c-W+1)
+$$
+
+其中 $W$ 是长时窗口的长度（Eq. 7）。任务进度和最终成败被刻意排除在奖励之外，留给闭环评测独立检验（§3.5）。
+
+更新方式是组相对的 PPO。PPO 用新旧策略对同一动作的概率比乘以优势，再把概率比裁剪在 $[1-\varepsilon,1+\varepsilon]$ 内，防止一次更新走得太远，推导见 [[RL/PPO_逻辑重构版|PPO]] 笔记。WALL-SS 不训练 critic，而是采用 GRPO 的做法：对同一输入采样一组结果，用组内的均值和标准差归一化回报作为优势。具体地，片段奖励先折扣累加成回报 $G_{i,c}=\sum_{u=c}^{C}\gamma^{u-c}r_{i,u}$，再在同组 $K$ 条滚动之间标准化，$\hat A_{i,c}=\mathrm{sg}[(G_{i,c}-\mu_c)/(\sigma_c+\epsilon)]$（§3.5）。每个视觉 token 用 PPO 的裁剪目标更新：
+
+$$
+\rho_{i,n}(\theta)=\frac{\pi^V_\theta(z_{i,n}\mid\xi_{i,n})}{\pi^V_{\theta_{\mathrm{old}}}(z_{i,n}\mid\xi_{i,n})},\qquad
+\mathcal L_{\mathrm{PG}}=-\mathbb E_{\mathrm{bal}}\Big[\min\big(\rho_{i,n}(\theta)\hat A_{i,c},\ \mathrm{clip}(\rho_{i,n}(\theta),1-\varepsilon,1+\varepsilon)\hat A_{i,c}\big)\Big]
+$$
+
+$\mathbb E_{\mathrm{bal}}$ 沿用 4.1 节的片段—尺度均衡；奖励不回传梯度，梯度只经过采样 token 的对数概率（Eq. 8）。同组样本的动作和起始状态都相同，组内好坏只来自视觉采样的随机性，这是组相对基线成立的前提。
+
+只追求奖励，生成器可能学会讨好打分器、牺牲画面质量。为此总目标再加两项：
+
+$$
+\mathcal L_{\mathrm{align}}=\mathcal L_{\mathrm{PG}}+\beta\,\mathbb E_{\xi}\Big[D_{\mathrm{KL}}\big(\pi^V_\theta(\cdot\mid\xi)\,\|\,\pi^V_{\mathrm{ref}}(\cdot\mid\xi)\big)\Big]+\lambda_{\mathrm{AR}}\mathcal L^{\mathrm{real}}_{\mathrm{AR}}
+$$
+
+KL 项把策略限制在冻结的参考生成器附近，真实轨迹上的自回归回放 $\mathcal L^{\mathrm{real}}_{\mathrm{AR}}$ 保持真实数据的外观，并抑制奖励投机（Eq. 9）。视觉 tokenizer、打分器、参考生成器和任何产生动作的模块都冻结，只更新生成器和它的条件适配器；采样批次在有限次更新后刷新（§5.2）。
+
+我的判断：两个打分器的负样本都是人为构造的明显错配，例如平移或反转的动作、拼接或不同步的画面。它们擅长发现“机械臂没按指令走”和“画面跳了”，却未必能发现接触时物体的反应错了。$R_{\mathrm{act}}$ 只比较画面转移与末端动作是否一致；一个机械臂完全按指令运动、物体却被“吸”起来的片段，它很可能照样给高分。因此强化学习能修正的主要是机械臂运动和衔接，接触结局仍要靠 4.2 节的数据来约束。
+
+### 4.6 动作专家：读取同一份世界状态（主线二）
+
+主线一的方法到此为止。主线二问的是反方向的问题：视觉模型回答“给定动作，世界会怎样变化”，动作专家则回答“给定当前世界和任务，下一段该怎么动”（§3.4）。在第 $c$ 个动作块之前，它读取
+
+$$
+H^A_c=F^A_\omega\big(\mathrm{Read}_V(\mathcal M_c),\ E_s(s_c),\ T_g\big)
+$$
+
+其中 $\mathrm{Read}_V$ 只暴露已提交的视觉状态，$s_c$ 是本体感知或计划端的状态，$E_s$ 是它的编码器（§3.4）。动作专家沿用同团队此前 WALL-OSS 系列 VLA 模型中的 flow matching 动作专家。flow matching 从噪声出发，学习一个速度场，把噪声逐步推向真实动作；这里带噪的动作槽通过交叉注意力读取 $H^A_c$，预测下一个动作块 $A_c$（§3.4）。掩码排除当前片段的视觉目标、当前的动作条件和所有未来记录。
+
+动作专家输出的是可执行的低维轨迹 $\hat A_c$，它与视觉条件 $X^A_c$ 是两回事：预测动作和外部动作都走同一个接地映射 $\hat X^A_{c,j}=\Gamma_j(\hat A_c,s_c)$ 变成视觉条件，视觉模型从不读取动作专家的内部状态（§3.4）。两者在成对的教师强制样本上联合训练：两条分支读同一份动作之前的记忆 $\mathcal M_c$，示范动作既是动作专家的目标，又是其真实画面后果的条件，$\mathcal L_{\mathrm{cotrain}}=\mathcal L_{\mathrm{long}}+\lambda_A\mathcal L_{\mathrm{act}}$；没有成对动作的样本只保留视觉损失（Eq. 6）。
+
+模型因此有两种用法。递归想象时，动作预测、视觉生成和记忆提交交替进行，模型自己想象一整段任务；真机部署时，本体状态 $s_c$ 由实测值更新（§3.4）。从掩码的定义看，动作专家只读已提交的历史、不读当前片段的预测，所以我的理解是：真机控制时它不依赖生成的未来画面，世界模型对策略的帮助来自共享的表示和记忆，而不是先想象、再行动。论文也没有测试用想象来选动作的模式。
+
+作者认为这种共享有两个好处：动作目标可以直接塑造世界模型所用的表示；4.5 节对视觉动力学的对齐，会通过同一份状态间接传给动作专家，尽管动作专家本身没有收到任何奖励梯度（§6.4、§6.6）。代价是动作专家与生成器绑定，换一个生成器就要重新联合训练，这一点在 5.5 节解读对齐前后的对比时很重要。
+
+### 4.7 训练与推理流程汇总
+
+```text
+初始化：视觉生成器来自 InfinityStar；视频 VAE 全程冻结
+阶段 1  动作对齐的自回归训练（干净历史）
+        D_ac 样本带渲染的动作条件，D_vid 样本动作条件为空；所有视角、所有尺度按 Eq. 1 训练
+        动作专家在成对样本上联合训练（Eq. 6）
+阶段 2  长时适应：多片段连续窗口，开启时间—尺度记忆
+        混合干净历史、按年龄污染的历史、滞后模型自生成的历史（Eq. 4–5）
+阶段 3  视觉动力学对齐
+        先训练两个打分器并冻结
+        每轮：刚冻结的行为模型在同一动作序列下采样 K 条滚动 → 解码打分 → 组内归一化
+        按 Eq. 8–9 只更新生成器与条件适配器
+推理：动作条件滚动
+        构造一次锚点 → 每个片段：编码当前动作块 → 三个视角由粗到细生成 → 提交 → 记忆老化与淘汰
+        从同一已提交状态分叉、换动作或随机种子，得到反事实未来
+推理：闭环评测
+        冻结的外部策略读最新生成的三视角画面和指令 → 输出动作块
+        action bridge 把动作块重采样到训练时的控制频率和末端表示 → 生成下一片段
+        初始化之后不注入任何真实观测或动作
+部署：真机控制（主线二）
+        动作专家读取由真实观测写入的记忆、本体感知和指令 → 输出可执行动作块
+```
+
+§6.4 的对比中，动作专家在对齐前后的生成器上各做了一次相同的联合训练。论文没有报告模型参数量、训练数据量与算力、各阶段步数、尺度数与片段长度，也没有报告 $W_M$、$B_{\mathrm{KV}}$、$d$、$K$ 和各损失权重，全文没有附录；生成速度同样没有报告。
+
+## 5. 实验：主张是否成立
+
+主线要成立，需要以下主张为真：
+
+- **C1：** 生成的未来由输入的动作决定，而不只是由场景和指令决定。它检验 4.1、4.2 节。
+- **C2：** 时间—尺度记忆加 dream forcing，能在有界记忆下让一分钟滚动保持动作、衔接和状态的一致。它检验 4.3、4.4 节。
+- **C3：** 在模型自己的滚动上做强化学习，能减少动作漂移和长时不一致，而不损害画面。它检验 4.5 节。
+- **C4：** 同一个策略在模型里和真机上的闭环结果一致，模型可以用来给 checkpoint 排序。这是主线一的系统级结论。
+- **C5：** 读取世界模型状态的动作专家是一个强的真机策略，而且世界模型变好会让策略变好。这是主线二。
+
+阅读下面的结果前要知道两点。第一，生成质量基准由作者从自己的训练数据混合中构建，打分沿用 WorldArena 协议，所有数字都属于论文 2026 年 8 月版本的模型、数据和协议（§6.1）。第二，除闭环一致性实验给出了 bootstrap 置信区间外，其余实验都没有报告重复次数或方差。
+
+### 5.1 C1：未来由动作决定
+
+**实验问题。** 模型的未来是否真的依赖动作？这需要两类证据：拿到动作的模型比拿不到动作的模型更会跟随轨迹；从同一画面出发换动作，未来随之改变。
+
+**设置。** 作者构建了一个具身视频生成基准，包含 200 个分布内任务和 100 个分布外任务，覆盖不同物体、场景、视角、机器人形态、动作动词和恢复行为（§6.1）。分布外部分考察语言和组合泛化：新的物体—动作搭配、改写的指令、未见过的场景布置和组合任务。80% 的样本附带同步的控制轨迹，用于动作条件评测，其余 20% 是文本加图像生成视频（§6.1）。
+
+**结果。** 下表转写自 Table 1，只列出与主张相关的列，各列最好值加粗；表现不突出的 Wan2.1-1.3B 省略。
+
+| 模型 | Image Quality | Motion Smooth. | Subject Consist. | Interaction Quality | Instruction Following | Trajectory Acc. | Action Following |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| InfinityStar | 0.602 | 0.601 | 0.803 | 0.484 | 0.406 | 0.251 | – |
+| Wan2.2-14B | 0.690 | **0.793** | 0.803 | 0.476 | 0.394 | 0.159 | – |
+| CogVideoX-5B | **0.718** | 0.686 | 0.776 | 0.400 | 0.380 | 0.177 | – |
+| Cosmos3-Nano | 0.693 | 0.701 | 0.861 | 0.516 | 0.410 | 0.202 | 0.044 |
+| WALL-SS | 0.697 | 0.715 | **0.873** | **0.546** | **0.471** | **0.539** | **0.290** |
+
+WALL-SS 的优势集中在与动作和交互相关的列：Trajectory Accuracy 为 0.539，其余模型都不超过 0.251；Action Following 为 0.290，唯一有数的 Cosmos3-Nano 只有 0.044（Table 1）。画面质量只是持平：Image Quality 低于 CogVideoX-5B，运动平滑度低于 Wan2.2-14B，透视合理性也低于 CogVideoX-5B 的 0.900（Table 1）。表中 WALL-SS 一行是强化学习对齐后的模型，它的两项动作指标与 §6.4 中对齐后的数值相同；对齐前的 0.264 和 0.512 同样远高于对照，所以这里的差距主要不是强化学习带来的。
+
+另一组证据是反事实滚动：固定初始画面和指令，只改变未来的控制轨迹，生成的末端轨迹随之分开（Fig. 7）。这组图更接近干预实验，但只是几个定性例子。
+
+**说明了什么。** WALL-SS 生成的机械臂运动对输入动作敏感，并且大体走在规定的轨迹上，这一点比通用视频模型强得多。但 Trajectory Accuracy 只衡量机械臂，而渲染的动作视频本身就在画面上标出了末端该在哪里；这个结果说明模型会把机械臂画到该在的位置，不说明物体对接触的反应是对的。
+
+**没说明什么。** 第一，Trajectory Accuracy 的大差距主要反映“能否拿到动作”：除 Cosmos3-Nano 外，对照都是不接收动作的通用视频模型，Action Following 一列为空，它们只能根据指令猜机械臂怎么动；Cosmos3-Nano 如何接收这套末端动作，论文没有交代。第二，论文没有说明对照模型是否在同一数据上微调过，而基准就是从 WALL-SS 的训练数据混合中构建的，在分布内任务上 WALL-SS 是同域模型。第三，Table 1 没有拆分分布内和分布外的结果，正文关于分布外泛化更强的说法没有对应数字（§6.1）。第四，分尺度注入与更简单的动作接法、有无介入数据，都没有消融；唯一的“同一模型改造前后”对比，是从没见过机器人数据的 InfinityStar。正文还说视觉到动作的注意力集中在夹爪和被操作物体附近（§6.2），但没有给出图或数字。
+
+### 5.2 C2：一分钟滚动中的记忆与 dream forcing
+
+**实验问题。** 第 2 章把长时问题拆成了暴露偏差和记忆两难。这组实验回答：去掉 dream forcing、去掉远期记忆、或者改成不压缩的全历史，各会怎样（§6.3）。
+
+**设置。** 所有变体从同一组同步多视角观测出发，接收同一串规定动作，滚动到 60 秒；初始化后每个片段都由模型自回归生成并提交，真实未来只作为评测参考，从不反馈给模型（§6.3）。对照有三个：w/o dream forcing 保留推理时同样的记忆，只去掉在自生成历史上的训练；recent-clip only 丢掉远期记录，只以最近生成的状态为条件；full-history KV 以统一精度保留全部历史，开销随时长增长，作为质量参照（§6.3）。指标有三个。末端轨迹误差先跟踪生成视频中的末端，再用归一化动态时间规整把它与参考轨迹对齐后计算偏差；片段边界误差在每个提交边界附近，由机器人和物体的运动轨迹测量跳变；持久状态一致性评估每个窗口内机器人位姿、被操作物体、接触关系和任务相关物体状态的保持程度（§6.3）。
+
+![Figure 9: memory and dream forcing ablation](WALL-SS_论文阅读笔记-assets/figure-9-memory-ablation.png)
+
+**读图：** 横轴是滚动时间，纵轴是归一化后的指标，(a)(b) 越低越好，(c) 越高越好。四条线在 0 秒时重合，之后分开：只留最近片段的点线最快恶化，无 dream forcing 的点划线其次，完整模型的实线和全历史的虚线一直贴在一起。指标经过归一化，没有原始单位；论文没有说明曲线来自多少条滚动，也没有解释浅色阴影的含义。
+
+**结果。** 从图中读出 60 秒处的值：轨迹误差，完整模型约 0.19，无 dream forcing 约 0.49，只留最近片段约 0.81，全历史约 0.14；边界误差依次约为 0.13、0.51、0.64、0.11；状态一致性依次约为 0.81、0.50、0.31、0.84（Fig. 9）。
+
+**说明了什么。** 三个结论各对应主线的一环。第一，dream forcing 不可缺少：记忆机制完全相同，只去掉在自生成历史上的训练，轨迹误差就约为完整模型的 2.6 倍，边界误差约为 4 倍。记忆还在，不等于模型会用不完美的记忆。第二，只留最近片段的退化更严重，说明最后一段画面不足以恢复持久状态，远期记忆同样不可少。第三，全历史在三个指标上都略好于完整模型，所以时间—尺度记忆不是免费的，它用一点精度换来与时长无关的开销。
+
+**没说明什么。** 这笔交换是否划算无法判断，因为论文没有报告任何变体的显存、注意力计算量或生成延迟，也没有报告 $B_{\mathrm{KV}}$ 和 $W_M$。也不清楚全历史和只留最近片段这两个变体是否用 dream forcing 训练过。60 秒是测试的最长时长，而 $W_M$ 未知，所以不知道这个测试是否超出了记忆窗口。dream forcing 的两个分支也没有分别消融。
+
+论文还用另外三组结果支持这一主张，它们的证据力都较弱。
+
+**画面质量随时间。** Fig. 10 逐窗口比较 PSNR、FID 和 FVD，WALL-SS 在所有窗口都优于 InfinityStar、Wan2.1、Wan2.2 和 Cosmos3（§6.3）。但这些对照大多不接收动作，生成的未来本来就无法与参考视频逐像素对齐，所以差距混合了“有没有动作”和“长时是否稳定”两个因素。从图中还能看到，WALL-SS 的 PSNR 在 3 到 15 秒之间从约 25 dB 降到约 18 dB，之后才走平：与真实未来的像素级吻合很早就丢失了，长时主张主要依靠 Fig. 9 的结构性指标。
+
+**跨视角一致性。** Fig. 11 用一个冻结的线性探针从生成的表示中恢复三维结构，并用标定后的点匹配测量跨视角对应误差（§6.3）。WALL-SS 的三维探针误差最低；但从图中看，DINOv2 的对应误差约 50 像素，略低于 WALL-SS 的约 55 像素。对照中混有 DINOv2、V-JEPA 这类不生成视频的表征模型，论文没有说明它们怎样参与这项评测。
+
+**单条倒水滚动。** Fig. 8 的图注称，接触密集的倒水阶段逐帧误差始终低于图像对角线的 0.5%。从图中看，低于 0.5% 的只是中段的倒水阶段，其余阶段约为对角线的 0.7%–1.4%，而且全图只有一条滚动。
+
+### 5.3 C3：强化学习对齐减少漂移
+
+**实验问题。** 强化学习对齐能否在监督训练之外，进一步减少动作漂移和长时不一致，又不牺牲画面？
+
+**设置。** 对比监督训练得到的 checkpoint 和它对齐后的版本。两者使用完全相同的留出初始画面、动作条件和采样参数，都从自己生成的历史继续滚动，也就是奖励被优化时所处的情形（§6.4）。指标沿用 5.1、5.2 节的协议。
+
+**结果。**
+
+| 指标 | 监督训练 | 对齐后 |
+|---|---:|---:|
+| Action Following ↑ | 0.264 | 0.290 |
+| Trajectory Accuracy ↑ | 0.512 | 0.539 |
+| 片段边界误差 ↓ | 0.118 | 0.104 |
+
+持久状态一致性同步提高，主体一致性、图像质量等外观指标在评测噪声内不变，但这两句都没有给出数字（§6.4）。从质性结果看，监督模型在滚动后期容易累积方向误差，对齐后的模型一直贴近规定路径（§6.4）。
+
+**说明了什么。** 提升恰好落在两个打分器针对的方向上，即动作跟随和长时衔接。作者解释说，幅度有限是设计使然：对齐从一个强的监督模型出发，又被 KL 约束在它附近，作用是修正残余的错误，而不是重新学习动力学（§6.4）。
+
+**没说明什么。** 第一，评测指标与奖励是同一类量：Action Following、Trajectory Accuracy 和 $R_{\mathrm{act}}$ 衡量的都是画面与动作是否一致，边界误差和 $R_{\mathrm{long}}$ 衡量的都是衔接。在这些指标上变好属于目标之内的提升，排除不了打分器被利用的可能；没有方差，也没有交代“评测噪声”有多大。第二，作者认为，因为奖励刻意排除了任务进度和成败，5.4 节的闭环评测可以独立检验这些动力学层面的提升确实传递到了策略评测上（§6.4）。但闭环评测只用了对齐后的模型，没有用监督模型做同样的实验；它能说明对齐后的模型是一个不错的评测器，却不能说明对齐让评测变得更准。更独立的信号是真机上的动作专家，见 5.5 节。
+
+### 5.4 C4：模型能替真机给 checkpoint 排序
+
+**实验问题。** 回放保真不足以说明模型能评测策略：在闭环中，滚动误差会改变策略之后的动作，进而改变结局（§6.5）。所以要让同一个策略分别在模型里和真机上闭环运行，再比较结局。
+
+**设置。** 被评测的是同团队另一个世界—动作模型 WALL-WM 的 5 个 checkpoint，按验证集表现从弱到强选取（§6.5）。任务是 6 个留出任务，每个都分解为有序子任务：把眼镜放到架子上、按顺序把水果放进篮子、倒水、把环套上杆、把物品放进抽屉、把衣物放进洗衣篮（Table 2）。每个任务—checkpoint 组合在 20 个匹配的初始布置上各跑一次，共 $6\times5\times20=600$ 对模型—真机滚动（§6.5）。模型侧按 4.7 节的闭环流程运行，初始化后没有任何真实反馈；标注员在不知道来源的情况下标注结局和子任务完成情况，无法恢复的生成瑕疵一律记为失败（§6.5）。置信区间用分层 bootstrap 估计，全程使用对齐后的模型。
+
+![Figure 12: closed-loop calibration and checkpoint ranking](WALL-SS_论文阅读笔记-assets/figure-12-sim-real-calibration.png)
+
+**读图：** (a) 每个点是一个任务—checkpoint 组合，横轴是真机成功率，纵轴是模型中的成功率，虚线表示完全一致，实线是最小二乘拟合。(b) 每个任务内 5 个 checkpoint 的成功率，灰柱是真机、彩柱是模型，误差棒是每格的二项标准误，ρ 是该任务内的 Spearman 秩相关。每格只有 20 次试验，按成功率 0.5 计算，二项标准误约为 0.11，所以单个格子之间的差别大多在噪声以内。
+
+**结果。** 下表汇总 Table 3 的三个层级，方括号内为 95% 置信区间。
+
+| 层级 | 指标 | 数值 |
 |---|---|---|
-| Conventional video diffusion | visual history $\rightarrow$ future clip | action 不显式，通常固定 clip |
-| Action-conditioned diffusion | history + action $\rightarrow$ future clip | action 可控，但仍主要按独立 clip 去噪 |
-| WALL-SS streaming action-causal AR | history, action, task $\rightarrow$ coarse-to-fine clip；再 commit | 显式概率与 streaming state，但承受 AR error accumulation |
+| 30 个任务—checkpoint 组合的校准 | 平均绝对误差 | 0.062 [0.06, 0.11] |
+| | 有符号偏差，模型减真机 | +0.028 [−0.01, 0.06] |
+| | 校准斜率，理想为 1 | 0.84 [0.65, 0.97] |
+| | 相关系数 r | 0.93 |
+| 任务内 checkpoint 排序 | 59 对无并列组合的两两排序准确率 | 0.89 [0.76, 0.95] |
+| | 平均 Spearman ρ | 0.88 |
+| | 平均选择遗憾，括号内为最差任务 | 0.025（0.10） |
+| 600 对逐回合一致性 | 平衡准确率 | 0.88 [0.83, 0.93] |
+| | 成功召回 / 失败召回 | 0.90 / 0.86 |
+| | 假阳性率，即真机失败被演成成功的比例 | 0.136 [0.09, 0.19] |
 
-最直接的 architecture baseline 是 InfinityStar：它已经把 video 建模为“clip 间自回归、clip 内 next-scale refinement”。WALL-SS 在此基础上加入 action grounding、time–scale memory、dream forcing、visual RL alignment 和 action expert。因此论文不能被解读为从零证明 next-scale AR 优于所有 diffusion world model；更准确的是把一个强 next-scale video prior 改造成机器人交互系统。
+校准斜率 0.84 小于 1，说明模型高估了较弱的 checkpoint（§6.5）。排序只在任务内部比较，以免把任务难度混进策略好坏；模型在 6 个任务中的 4 个选中了真机上最好的 checkpoint（§6.5、Fig. 12b）。选择遗憾的定义是：真机上最好的 checkpoint 与模型选中的 checkpoint，在真机成功率上的差值（Eq. 12）。
 
-### Exact delta
+**反直觉之处：** 平均校准很好，掩盖了一个危险的方向。332 次真机失败中，有 45 次在模型里被演成了成功，假阳性率为 0.136；反方向的错误，即真机成功被演成失败，只有 28 次（Fig. 13a）。按混淆矩阵计算，模型中的成功率比真机高 $(45-28)/600\approx0.028$，正好是表中的有符号偏差。对评测器来说，假阳性正是悄悄抬高弱 checkpoint 的那个错误方向（§6.5）。
 
-WALL-SS 的核心改动可压缩为：
+![Figure 13: closed-loop outcome and stage-wise bias](WALL-SS_论文阅读笔记-assets/figure-13-outcome-bias.png)
 
-> **让 action 在每个未来 clip 的所有生成尺度上保持可见；把生成时产生的 scale-specific causal KV 反向用作“近细远粗”的历史；再利用 AR log-probability 对固定 action 下的自生成视觉轨迹做受约束 RL。**
+**读图：** (a) 600 对回合的混淆矩阵，行是真机结局，列是模型结局，括号内是按行归一化的比例。(b) 各执行阶段的边际偏差，即模型成功率减真机成功率，误差棒为二项标准误。(c) 各任务每次子任务转移的条件偏差 $T^{\mathrm{wm}}-T^{\mathrm{real}}$，越红表示模型越乐观，斜线表示该任务没有这一转移。
 
-## Method
+偏差随阶段变化：抓取阶段基本校准（−0.01），搬运与对准轻微乐观（+0.04），接触与插入最乐观（+0.08），到完成阶段回落（+0.02）；条件转移偏差在插入任务上最高，达 +0.12（§6.5）。这与选错 checkpoint 的位置吻合。从 Fig. 12b 读出，插入任务 T4 中真机最好的是第 4 个 checkpoint，成功率 0.50；模型却选了第 5 个，它在模型里是 0.60，在真机上只有 0.40，遗憾 0.10，正是全表最差的一项。另一个选错的任务是 T1，遗憾约 0.05。接触阶段的乐观，在这里直接变成了一次错误的选择。
 
-### 1. 两个自回归轴：时间与尺度
+**说明了什么。** 在 6 个任务、一族策略的范围内，模型在任务内排序和总体成功率上与真机基本一致，可以用来粗筛 checkpoint。它的错误有方向性，集中在接触密集的转移上，与 4.5 节对奖励的分析一致。
 
-WALL-SS 不是逐像素或逐视觉 token 地串行生成。它有两个层级：
+**没说明什么。** 第一，被评测的只有同团队的 WALL-WM 一族策略；换成失败模式不同的策略，例如 π0.5，校准是否成立没有测试。论文也没有说明 WALL-WM 的训练数据以及介入数据是由哪些策略采集的，如果介入数据就来自这族策略，模型可能见过它们典型的失败（推断）。第二，“留出任务”没有说明是相对哪部分数据留出的。第三，实验没有任何对照：既没有用其他世界模型作评测器，也没有 WALL-SS 的消融版本，评测质量无法归因到任何一个组件。第四，每格 20 次试验，单格差异基本无法分辨，论文自己也只建议看总体趋势（§6.5）。
 
-1. **时间轴：** $V_1\rightarrow V_2\rightarrow\cdots\rightarrow V_C$，每个 clip 的完成状态成为下一 clip 的 context；
-2. **尺度轴：** 同一 $V_c$ 内从 coarse visual codes 到 mid/fine residual codes；同一尺度内的 token map 可并行预测。
+### 5.5 C5：读取世界模型状态的动作专家
 
-每个尺度预测相对于此前累计 reconstruction 的 residual visual codes。这样 coarse scale 决定布局、主要运动和大体接触关系，fine scale 补充纹理与局部细节。其假设是早期 coarse decision 足以稳定主要动力学，而后续 scale 可以修正视觉残差。
+**实验问题。** 读取世界模型状态的动作专家在真机上是不是一个强策略？世界模型变好时，策略是否随之变好？
 
-对 clip $c$、scale $\ell$、residual repeat $r$ 的 visual bundle $Z_{c,\ell,r}$，监督目标可以写为：
+**设置。** 在带同步头部和腕部相机的桌面双臂平台上部署 4.6 节的动作专家：每个动作块边界，策略读取最新的多视角观测、指令和本体感知，预测下一个可执行动作块（§6.6）。7 个任务分两类：直接操作类有把杯子摆成倒三角、把勺子放进碗、把环套上杆、把物品捡进篮子；按指令操作类有整理耳机、按形状分类物品、按顺序按按钮（§6.6）。对照为 π0.5、LingBot-VA 和 DreamZero，作者称它们使用相同的任务定义、观测、场景随机化和打分规则，没有特权状态（§6.6）。指标为 Task Progress；正文称同时报告严格成功率，但全文没有给出。
 
-$$
-\mathcal{L}_{AR}
-=-
-\mathbb{E}_{D}
-\mathbb{E}_{(c,\ell,r)\sim \mathrm{Bal}}
-\left[
-\frac{1}{N_{c,\ell,r}}
-\log p_\theta
-\left(
-Z_{c,\ell,r}
-\mid
-Z_{c,\prec(\ell,r)},
-M_c,
-X^A_{c,\kappa(\ell)},
-g
-\right)
-\right].
-$$
+![Figure 14: real-robot task progress](WALL-SS_论文阅读笔记-assets/figure-14-real-robot.png)
 
-这里 $\mathrm{Bal}$ 对 clip、scale 和 residual repeat 做平衡，$N_{c,\ell,r}$ 是有效视觉决策数。缺少可靠 action 的样本令 $X^A=\varnothing$，但仍保留 video likelihood。
+**读图：** 每组四根柱依次是 π0.5、LingBot-VA、DreamZero 和 WALL-SS，纵轴是 Task Progress，最后一组是 7 个任务的不加权平均。图中没有误差棒，也没有标注试验次数。
 
-### 2. ActionBridge 与 scale-aligned causal conditioning
+**结果。** WALL-SS 的平均 Task Progress 为 69.1，π0.5 为 49.6，DreamZero 为 44.1，LingBot-VA 为 34.0（§6.6）。按指令操作的三个任务上，WALL-SS 分别为 70、80、63，最好的对照分别为 66、55、31；直接操作中，捡进篮子达到 98.5，摆杯子和放勺子分别为 53 和 58，都是最高（§6.6）。另一组结果来自 5.3 节的对齐实验：在监督生成器和对齐后的生成器上分别做完全相同的动作专家联合训练，真机平均 Task Progress 从 64.6 升到 69.1（§6.4）。作者称提升集中在接触密集的搬运段和多阶段任务上，并据此认为，对齐锐化了“场景该怎样随给定动作运动”这一物理先验，而这正是动作专家选动作时读取的东西（§6.4）。
 
-#### 2.1 Action canonicalization
+**反直觉之处：** 并非所有任务都领先。从 Fig. 14 读出，在把环套上杆这个插入任务上，π0.5 约为 74，WALL-SS 约为 61，明显落后，正文列举领先任务时没有提到它。把读出的约 61 代入，WALL-SS 七个任务的平均正好是 69.1，与正文一致。捡进篮子任务上，DreamZero 约为 98，与 WALL-SS 基本持平。
 
-不同 robot/UMI action 先转为统一 end-effector 表示：
+**说明了什么。** 动作专家可以部署，平均进度明显高于三个对照，在需要记住顺序的按按钮任务上优势最大。对齐前后 4.5 分的提升，是奖励之外相对独立的信号，说明视觉动力学的改进可以经由共享状态传到策略上。
 
-- 左右 wrist position 与 orientation；
-- normalized gripper opening；
-- 与 RGB 对齐的 timestamp；
-- 相机内参、外参和机器人 kinematics。
+**没说明什么。** 第一，没有试验次数、方差和严格成功率；对齐前后的两个动作专家是分别联合训练的（见 4.6 节），论文也没有报告重复训练，所以 4.5 分的提升和各任务的差距都无法判断显著性。Task Progress 对部分完成也给分，可能放大中间步骤上的优势。第二，对照的训练数据和微调方式没有交代；WALL-SS 用了在部署平台几何下采集的私有数据，如果对照没有在同样的数据上微调，差距可能主要来自数据。第三，没有不与世界模型联合训练的动作专家作对照，“世界建模帮助了策略”只有对齐前后这一组间接证据；记忆帮助顺序任务的说法，也只是任务类型与得分的对应，没有消融记忆。
 
-对于 end-effector keypoint $\tilde x_e$，论文把它投影到 head-camera image plane：
+### 5.6 证据索引
 
-$$
-\tilde u=K_hT_{h\leftarrow e}\tilde x_e,
-\qquad
-u=
-\left(
-\frac{\tilde u_x}{\tilde u_w},
-\frac{\tilde u_y}{\tilde u_w}
-\right).
-$$
-
-动作被渲染成 video-like condition：点表示末端中心，局部坐标轴表示 orientation，颜色区分左右臂并编码 gripper state，marker scale 表示相对深度。该表示与 RGB 共享 frame index、resize/crop 和 tensor layout。
-
-#### 2.2 为什么不是一个 global action prompt
-
-对每个 camera view，deterministic renderer 只使用 prescribed control、rollout state 和 calibration，把计划轨迹映射到相同视觉 timeline；它不能读取未来 telemetry 或 target video。causal action encoder 连续处理动作流，再按与 RGB 相同的 clip interval 切片。
-
-对于 visual scale $\ell$，函数 $\kappa(\ell)$ 选择不超过 $\ell$ 的最细 action scale。query 只能读取：
-
-- task/text；
-- 当前 clip；
-- 当前 view；
-- 与当前 visual scale 对齐的 action prefix；
-- 已提交的 causal visual states。
-
-其他 views 的 action、相邻 clips 和 future controls 被 block-diagonal mask 排除。跨视角 adapter 只交换同一时刻、已经因果可见的 visual state。
-
-**分析推断：** action video 是很强的几何 inductive bias，能让网络直接看到“末端应该在图上怎么走”；它也可能成为 shortcut。若 calibration 或 camera pose 发生变化，模型可能先失去 action following，而不是逐渐退化。
-
-### 3. Time–Scale Memory
-
-#### 3.1 Memory record
-
-在每个被保留的 pre-prediction scale boundary $s\in S_M$，模型保存目标尚未出现前的 causal state：
-
-$$
-B_{u,s}=
-\left(
-H^{pre}_{u,s},
-\mathcal{A}_u
-\right),
-$$
-
-其中 $\mathcal{A}_u$ 是同一物理 interval 的 action bank。对第 $c$ 个 clip，memory 为：
-
-$$
-M_c=
-\{H_{anc}\}
-\cup
-\left\{
-B_{c-\delta,s(\delta)}
-\mid
-\delta\in D_c
-\right\},
-$$
-
-并要求：
-
-$$
-\delta_1<\delta_2
-\Rightarrow
-s(\delta_1)\ge s(\delta_2).
-$$
-
-也就是 history 越新，读取的 scale 越细；history 越旧，只保留 coarse cumulative prefix。
-
-#### 3.2 三类状态
-
-- **Identity anchor $H_{anc}$：** 只来自初始观测 $O_0$，用于稳定 object identity 与全局 layout，不包含 future action，也不替代当前动态状态。
-- **Rolling visual records：** 保存中间 world state；最近 fine、远端 coarse。
-- **Paired action records：** 每个 visual record 与造成它的 action interval 绑定，避免只记“现在是什么样”却忘记“如何到达这里”。
-
-论文强调 aging 并不是把 fine KV 在线压缩成 coarse KV；生成时已经保存多个 scale boundary，随年龄增长只是切换读取哪个预计算记录。每个记录在最后一次 scheduled read 后淘汰，因此：
-
-$$
-\sup_c \operatorname{mem}(R_c^{mat})\le B_{KV},
-$$
-
-理论上 memory 与已经完成的 clip 数量无关。
-
-#### 3.3 Commit 顺序
-
-一个 clip 的所有同步视角、所有 scale 生成完成后，bundle 才成为 persistent memory。随后状态机执行：
-
-~~~text
-assemble M_c
-→ encode A_c
-→ coarse-to-fine generate V_c
-→ commit synchronized bundle
-→ age scale records
-→ evict expired records
-→ start clip c+1
-~~~
-
-这避免 head view 已经进入 $c+1$、wrist view 仍停留在 $c$ 的 camera-wise causal mismatch。
-
-### 4. Scale-wise Dream Forcing
-
-clean teacher forcing 训练时总看到真实历史，推理时却持续读取自己的生成结果。WALL-SS 用两类历史扰动补这个 exposure gap：
-
-1. **Age-dependent corruption：** 对 memory 中不同年龄的 record 使用不同 corruption；
-2. **Self-generated suffix：** lagged streaming model 从当前 state 生成 detached 历史后缀，再要求当前模型从该 history 预测下一段 clean future。
-
-总目标为：
-
-$$
-\mathcal{L}_{long}
-=
-\mathcal{L}_{AR}
-+\lambda_{cor}\mathcal{L}_{cor}
-+\lambda_{self}\mathcal{L}_{self}.
-$$
-
-三个分支都预测同一个 clean future，只改变 causal history 的质量。
-
-**关键辨析：**
-
-- 它不是 reward optimization；
-- 它不是 Dreamer 中在 latent imagination 里训练 actor；
-- 它与 Self-Forcing / scheduled sampling 的联系比与普通数据增强更近；
-- detached/lagged generator 避免把下一段监督直接通过自生成 history 反传。
-
-### 5. World Action Policy
-
-visual model 回答“给定动作，世界怎样变化”；action expert 回答“给定当前世界和任务，下一段动作是什么”。
-
-action expert 读取：
-
-$$
-H_c^A=
-F_\omega^A
-\left(
-\operatorname{Read}_V(M_c),
-E_s(s_c),
-g
-\right),
-$$
-
-其中 $s_c$ 是 proprioceptive 或 plan-side state。noisy action slots 通过 cross-attention 读取该 context，并以 flow matching 预测 executable action chunk $\hat A_c$。
-
-要区分两个变量：
-
-- $\hat A_c$：action expert 输出的低维可执行轨迹；
-- $X^A_{c,j}=\Gamma_j(\hat A_c,s_c)$：经过 grounding/rendering 后供 visual model 使用的 scale-aligned condition。
-
-visual model 不读取 action expert 的 private hidden state。teacher-forced paired transition 中，同一 demonstrated action 同时作为 action expert target 和 visual consequence condition：
-
-$$
-\mathcal{L}_{cotrain}
-=
-\mathcal{L}_{long}
-+\lambda_A\mathcal{L}_{act}.
-$$
-
-没有可靠 action target 的 video-only sample 只保留 visual loss。
-
-### 6. On-policy Alignment of Visual Dynamics
-
-#### 6.1 “On-policy”指哪一个 policy
-
-这里的 policy 是 visual-token distribution：
-
-$$
-\pi_\theta^V(z_n\mid \xi_n),
-$$
-
-不是 robot controller。对固定的 $(O_0,A_{1:C},g)$，刚冻结的 behavior copy 采样 $K\ge2$ 条 visual trajectories。每组样本的 prescribed action 完全相同，优化只重新分配不同视觉后果的概率。
-
-#### 6.2 Reward
-
-两个冻结 scorer 在 decoded rollout 上给分：
-
-$$
-r_{i,c}
-=
-\lambda_{act}R_{act}
-\left(
-\hat V^i_{c-1:c},A_c
-\right)
-+
-\lambda_{long}R_{long}
-\left(
-O_0,\hat V^i_{b_c-1:c},A_{b_c:c}
-\right).
-$$
-
-- $R_{act}$：transition 是否符合 prescribed action；
-- $R_{long}$：state、clip boundary 和 cross-view consistency；
-- task progress 与 terminal success 被明确排除，保留给独立 closed-loop evaluation。
-
-scorer 的负样本由 shifted、reversed、cross-trajectory action，以及 spliced、drifted、view-desynchronized video 构造。其优势是可系统制造错误；风险是 generator 学会满足 scorer 的有限错误模式，而非所有真实物理规律。
-
-#### 6.3 Group-relative update 与 prior preservation
-
-各 rollout 的 discounted clip return 在组内标准化，不训练 critic：
-
-$$
-\hat A_{i,c}
-=
-\operatorname{sg}
-\left[
-\frac{G_{i,c}-\mu_c}{\sigma_c+\epsilon}
-\right].
-$$
-
-visual token 通过 clipped likelihood ratio 做 PPO/GRPO-style update。完整 regularization 为：
-
-$$
-\mathcal{L}_{align}
-=
-\mathcal{L}_{PG}
-+\beta
-\mathbb{E}
-\left[
-D_{KL}
-\left(
-\pi_\theta^V\Vert\pi_{ref}^V
-\right)
-\right]
-+\lambda_{AR}\mathcal{L}_{AR}^{real}.
-$$
-
-- reference KL 限制局部分布漂移；
-- real-trajectory AR replay 保持外观与真实数据 likelihood；
-- tokenizer、reward scorers、reference generator 和 action-producing module 冻结；
-- 只有 visual generator 与 conditioning adapters 更新。
-
-这正是 AR 相对 diffusion/flow generator 的一个实际优势：sequence/token log-probability 是模型原生输出，不需要先构造 endpoint likelihood proxy。
-
-## Data and Training
-
-### Data composition
-
-| 数据来源 | 论文披露内容 | 主要作用 |
-|---|---|---|
-| AgiBotWorld-Beta | 1,003,672 trajectories；清洗后 987,508 captioned clips，来自 165,560 unique videos | 多 embodiment、场景、物体和任务的 broad embodied prior |
-| ManipArena | 未报告样本数 | 增加 reasoning/contact-rich real-robot tasks |
-| X2-Robot private data | 未报告样本数 | 缩小部署 robot、camera geometry 与动作域差距 |
-| Non-embodiment UMI | 未报告样本数 | 低成本扩大 egocentric hand–object interaction |
-| Intervention/recovery data | 未报告样本数 | 覆盖 policy 访问的 off-nominal state、失败、rollback 和 correction |
-
-所有样本被整理成 10 FPS semantic clips。数据处理保留 source identity、calibration status、outcome/intervention tag、quality flag 和 representation version。
-
-### Modality-available routing
-
-定义 calibration mask：
-
-$$
-m_i^{cal}\in\{0,1\}.
-$$
-
-数据被路由为：
-
-$$
-\mathcal{D}_{ac}
-=
-\{(v_i,a_i,l_i):m_i^{cal}=1\},
-\qquad
-\mathcal{D}_{vid}
-=
-\{(v_i,l_i):m_i^{cal}=0\}.
-$$
-
-只有 $\mathcal{D}_{ac}$ 使用 action projection；$\mathcal{D}_{vid}$ 仍训练 visual dynamics 和 language grounding。把 action 错位样本降级为 video-only，比静默使用错误控制更可靠。
-
-### Intervention 与 rollback-replay
-
-论文保留两种人工介入：
-
-1. **Immediate intervention：** policy 出现错误或不安全趋势时，从当前真实状态直接接管；
-2. **Rollback-and-replay：** 先保留错误分支，再把系统带回错误前附近，由人执行 corrective branch。
-
-这类数据针对一个重要 shortcut：若训练集里几乎所有 gripper closing 都伴随成功 lift，生成器可能学成“夹爪闭合就把物体吸上来”，即 magnet-like grasp。失败、missed contact、drop、re-grasp 和 recovery 迫使模型区分 intent 与 physical effect。
-
-**证据边界：** 物理 rollback 不能精确恢复 object pose、contact state 和 compliance，因此两条 branch 只是 locally matched intervention，不是严格 counterfactual。论文也没有单独消融 intervention/recovery 数据量对 Figure 7、policy calibration 或 contact bias 的贡献。
-
-### Training stages
-
-1. **Action-grounded AR training：** frozen video VAE；优化 AR generator、action/view adapters；clean teacher-forced context。
-2. **Long-horizon adaptation：** 启用 bounded time–scale memory；混合 clean、corrupted 和 self-generated history。
-3. **Fidelity scorer training：** 用 matched/mismatched action 和真实/合成 inconsistency 训练两个 scorer，之后冻结。
-4. **Visual-policy alignment：** 从 supervised checkpoint 出发，用 fresh rollout、group-relative update、KL 和 AR replay 优化 visual generator。
-5. **Action-expert co-training / deployment：** paired transitions 上学习 flow action chunk；真实机器人执行时用测得 proprioception 更新 state。
-
-**待验证：** 论文没有提供完整 hyperparameter table、model size、训练 token 数、GPU 数、训练时长、各阶段步数或 memory schedule。代码若发布完整配置，仍需以仓库实现为准。
-
-## Experiments
-
-### 1. Embodied Video Generation
-
-作者从 generalized embodied-data mixture 构建 200 个 ID 和 100 个 OOD task；80% 带 synchronized action，20% 是 text+image-to-video。OOD 覆盖 novel object–verb pairing、paraphrase、unseen scene 和 composed task。
-
-Table 1（p.15）中与 action/world-model 能力最相关的数字为：
-
-| Model | Interaction Quality ↑ | Instruction Following ↑ | Trajectory Accuracy ↑ | Action Following ↑ |
-|---|---:|---:|---:|---:|
-| InfinityStar | 0.484 | 0.406 | 0.251 | – |
-| Cosmos3-Nano | 0.516 | 0.410 | 0.202 | 0.044 |
-| WALL-SS | 0.546 | 0.471 | 0.539 | 0.290 |
-
-**论文事实：** WALL-SS 在自建协议中显著提高 action-sensitive metrics，同时 aesthetic/image quality 只是与强视频模型接近，而非全面领先。
-
-**分析推断：** 这比“所有视觉指标都 SOTA”更可信，因为 improvement 集中在 embodied/action 维度；但 benchmark、数据 mixture 和评测器均由作者控制，且只有 Cosmos3-Nano 提供非空 Action Following baseline，公平性仍有限。
-
-### 2. Counterfactual action following
-
-Figure 7 固定 initial observation 与 instruction，只改变 future control trajectory；生成的 end-effector path 随 action branch 变化。Figure 8 的 pouring rollout 报告 contact-rich 阶段 frame-wise trajectory error 始终低于 image diagonal 的 0.5%。
-
-这组实验比普通 instruction-conditioned video 更接近因果干预，因为 scene/task prior 不变，唯一变化是 prescribed action。不过 trajectory tracking 仍只验证可见末端路径，不能充分验证 force、grasp stability、液体量或隐蔽物理状态。
-
-### 3. 60 秒 streaming rollout
-
-协议从相同 multi-view $O_0$ 和相同 action sequence 开始；初始化后不再喂 ground-truth frame，真实未来只用于 reference。比较四种 memory：
-
-- full WALL-SS；
-- w/o dream forcing；
-- recent-clip only；
-- full-history KV。
-
-Figure 9 分开测 trajectory error、cross-clip boundary error 和 persistent-state consistency；Figure 10 测逐窗口 PSNR/FID/FVD。分开测很重要：画面看起来连续，不代表 action effect 与 object state 正确。
-
-**关键观察：**
-
-- full-history KV 仍是质量上限，说明有损 time–scale retention 不是免费午餐；
-- bounded WALL-SS 与 full-history 接近，且 memory 不随 rollout length 增长；
-- w/o dream forcing 明显比完整模型差，说明 exposure-gap training 是核心机制；
-- recent-clip only 最快遗忘持久状态，表明最后一段视觉不足以恢复所有历史变量。
-
-### 4. Visual RL ablation
-
-在相同 held-out initial observations、actions 和 sampling parameters 下，比较 supervised 与 reward-aligned checkpoint：
-
-| Metric | Supervised | Aligned | 变化 |
-|---|---:|---:|---:|
-| Action Following ↑ | 0.264 | 0.290 | +0.026 |
-| Trajectory Accuracy ↑ | 0.512 | 0.539 | +0.027 |
-| Boundary Error ↓ | 0.118 | 0.104 | -0.014 |
-| Real-robot Task Progress ↑ | 64.6 | 69.1 | +4.5 |
-
-**论文事实：** appearance metrics 在 evaluation noise 内基本不变，作者将其归因于 KL 与 real AR replay。
-
-**分析推断：** 前三项正好是 scorer 直接优化的维度，属于预期的 in-objective gain；真实 action-expert Task Progress 是更独立的 downstream signal，但 action expert 在两个 generator 上分别进行了相同 co-training，仍混合了 representation 与 retraining effect。
-
-### 5. Closed-loop policy consistency
-
-六个 held-out tasks、五个 policy checkpoints、20 个 matched initial configurations，共：
-
-$$
-6\times5\times20=600
-$$
-
-组 generated–real rollout。相同 frozen external policy 分别与 WALL-SS 和真实机器人独立交互；初始化后 simulator 不接收真实观测或动作。盲审标注 final outcome 和有序 subtask completion。
-
-Table 3（p.21）：
-
-| 层级 | 指标 | WALL-SS |
-|---|---|---:|
-| 30 个 task–checkpoint cells | MAE ↓ | 0.062 |
-|  | signed bias → 0 | +0.028 |
-|  | calibration slope → 1 | 0.84 |
-|  | correlation ↑ | 0.93 |
-| Within-task ranking | pairwise accuracy ↑ | 0.89 |
-|  | mean regret ↓ | 0.025 |
-|  | mean Spearman $\bar\rho$ ↑ | 0.88 |
-| 600 episode pairs | balanced accuracy ↑ | 0.88 |
-|  | success recall ↑ | 0.90 |
-|  | failure recall ↑ | 0.86 |
-|  | false-positive rate ↓ | 0.14 |
-
-这里最值得注意的不是 0.93 correlation，而是 false-positive：
-
-$$
-P(\text{generated success}\mid\text{real failure})
-=
-\frac{45}{332}
-\approx0.136.
-$$
-
-如果 simulator 用于挑选 checkpoint，这种错误会“静默晋升”真实世界较弱的 policy。Figure 13 又表明 bias 不是均匀噪声，而集中在 contact/insertion。
-
-### 6. Real-robot action expert
-
-WALL-SS 在七个 tabletop bimanual tasks 上平均 Task Progress 为 69.1；论文报告 $\pi_{0.5}$ 为 49.6、DreamZero 为 44.1、LingBot-VA 为 34.0。WALL-SS 在 ordered classification、press button 和多阶段任务上的优势与 memory claim 一致。
-
-**证据边界：** Figure 14 没有 error bar；正文没有完整列出每任务 strict success、trial count、训练数据/模型容量匹配和显著性检验。该结果支持“action expert 可部署”，但不足以单独证明 next-scale world modeling 是优于所有 VLA baseline 的因果来源。
-
-## Evidence Audit
-
-| Claim | Direct evidence | Controls / ablations | Assessment |
+| 主张 | 直接证据 | 对照 / 消融 | 判断 |
 |---|---|---|---|
-| scale-aligned action 能使未来跟随 prescribed control | Table 1、Figure 7–8；固定 scene/instruction 改 action | InfinityStar/Cosmos3 baseline；counterfactual branches | **部分支持。** action-sensitive 指标提升大，但 benchmark/scorer 自建，缺少普通 action embedding 与 action-video adapter 对照。 |
-| bounded time–scale memory 支持 60 秒 rollout | Figure 9–10；无 GT feedback | recent-only、full-history、w/o dream forcing | **较强支持 60 秒范围。** 没有 raw memory/latency 或更长 horizon，不能外推为无限 streaming。 |
-| dream forcing 缓解 self-history exposure gap | Figure 9 的 w/o dream forcing | 相同 memory、移除 self-context training | **较强支持。** 但 age corruption 与 self-generated suffix 没有进一步分拆。 |
-| visual-token RL 修正 action drift 和 boundary inconsistency | Sec. 6.4 的 controlled checkpoint ablation | 相同 inputs/actions/sampling；KL+replay | **支持 scorer 对齐的指标。** reward-hacking robustness 与跨 scorer 泛化未验证。 |
-| WALL-SS 可用于 policy checkpoint ranking | 600 sim–real pairs，Table 3，Figure 12–13 | within-task ranking、bootstrap CI、stage bias | **有价值但不能安全替代真机。** 0.89 ranking accuracy 与 0.136 optimistic FPR 同时成立。 |
-| world-model representation 改善真实 policy | Task Progress 64.6→69.1；Figure 14 | supervised/aligned generator 上相同 action-expert co-training | **部分支持。** action expert 被重新共训，且真机 protocol 披露不完整。 |
-| intervention/recovery data 改善失败物理建模 | 数据设计、Figure 4、counterfactual narrative | 无独立 data ablation | **机制合理但未隔离。** 私有数据量与 mixture 权重也未报告。 |
+| C1 | 5.1 节；Table 1、Fig. 7 | 通用视频模型，多数不接收动作；Cosmos3-Nano | 部分支持；动作指标大幅领先，但对照多数拿不到动作，分尺度注入和介入数据都未消融 |
+| C2 | 5.2 节；Fig. 9，辅以 Fig. 8、10、11 | 去掉 dream forcing、只留最近片段、全历史 | 60 秒内支持；dream forcing 与远期记忆都不可少，有界记忆的成本收益未量化 |
+| C3 | 5.3 节；§6.4 | 对齐前的监督模型 | 部分支持；提升落在奖励针对的指标上，无方差、无独立物理审计 |
+| C4 | 5.4 节；Fig. 12、Fig. 13、Table 3 | 600 对配对滚动，bootstrap 置信区间 | 支持排序与平均校准；接触阶段偏乐观；只测了一族策略 |
+| C5 | 5.5 节；Fig. 14、§6.4 | π0.5、LingBot-VA、DreamZero；对齐前后的生成器 | 部分支持；均值领先，但无试验次数和方差，对照的训练数据未交代 |
 
-### Fairness of baselines
+跨主张看，最终结果混合了多种来源：InfinityStar 的视频先验、大规模公开数据、与部署平台同几何的私有数据、介入与恢复数据、动作渲染与分尺度注入、时间—尺度记忆、dream forcing、强化学习对齐和动作专家的联合训练。论文只隔离了其中两项：Fig. 9 隔离了记忆与 dream forcing，§6.4 隔离了强化学习对齐。生成质量基准、打分器和闭环任务都由作者构建，模型规模、训练算力和私有数据量都没有报告。
 
-- Table 1 的视频模型在 architecture、参数量、预训练数据、action interface 和 sampling recipe 上不匹配；WALL-SS 从 InfinityStar 初始化且用大量机器人/私有数据。
-- Cosmos3-Nano 是唯一带 Action Following 数字的外部 action baseline；多数通用视频模型该列为空，因此 0.290 的领先不能理解为完整 action-conditioned world-model leaderboard。
-- 真机 policy baseline 声称使用相同 tasks、observations、scene randomization 和 rubric，但没有给出等数据、等参数或等训练计算控制。
-- full-history KV 是很有价值的 quality upper bound，但没有报告它与 bounded memory 的显存、FLOPs 和 latency 曲线。
+## 6. 局限与失败场景
 
-### Gain attribution
+上面的证据边界，大多可以追溯到方法中的几个构造性选择。
 
-最终收益混合了：
+**奖励和指标只约束机械臂 → 接触结局偏乐观。** 4.5 节的两个打分器和 5.1 节的轨迹指标，衡量的都是机械臂是否按规定运动、画面是否连贯；接触时物体是否真的被抓住，只能靠 4.2 节的失败数据约束，而这部分数据的规模和作用都未知。4.4 节的自生成分支以真实未来为目标，也可能把模型生成的失败拉回成功。闭环实验显示的正是这种后果：偏差集中在接触与插入，并在插入任务上导致选错 checkpoint（见 5.4 节）。所以在成败取决于精确接触的任务上，例如插入、紧配合抓取和柔性物体操作，模型会系统性地高估策略：按 0.136 的假阳性率，大约每 7 次真实失败就有 1 次被演成成功。模型也不输出任何不确定性，评测时无法知道哪些回合的结局不可信。用它自动晋升 checkpoint，就有晋升弱策略的风险。
 
-1. InfinityStar 的 strong next-scale video prior；
-2. AgiBotWorld-Beta 的大规模 embodied data；
-3. X2-Robot/UMI 私有 domain adaptation；
-4. real intervention/recovery data；
-5. action rendering 与 scale-aligned mask；
-6. time–scale memory；
-7. dream forcing；
-8. visual RL alignment；
-9. action expert co-training。
+**固定窗口加初始锚点 → 窗口之外的历史只剩初始画面。** 4.3 节的记忆只保留最近 $W_M$ 个片段，更早的只剩初始锚点。如果任务需要的信息出现在窗口之前、之后又被遮挡，例如物品早已被放进关上的抽屉，或者已完成的步骤数超过窗口，模型就只能依赖初始画面，而初始画面反映的恰好是变化之前的状态。锚点会不会把已经改变的布局拉回初始状态，论文没有测试。60 秒是最长的测试时长，$W_M$ 又未知，更长任务的行为没有证据。
 
-Figure 9 隔离了 memory 与 dream forcing，Sec. 6.4 隔离了 RL alignment；论文没有给出 action projection、private data、intervention data 和 base initialization 的完整 attribution matrix。
+**动作通道依赖标定链和末端表示 → 标定漂移或换相机时，动作跟随可能失效。** 4.1 节的动作条件由末端轨迹投影到画面渲染而来，需要准确的时间同步、相机内外参和运动学（§4.3）。部署中如果相机被碰动或标定漂移，渲染出的动作视频会与画面错位，而模型学到的正是这种像素对齐的对应关系，动作跟随可能直接失效；这一点没有被测试。末端表示也不含力和柔顺性，接触时的物理只能从画面推断，这与第一条局限同源。与部署相同的相机几何只来自私有数据，跨相机、跨形态的泛化没有评测。
 
-### Missing decisive experiments
+**只验证了一族策略 → 评测器的校准不一定迁移。** 5.4 节的闭环实验只测了 WALL-WM 的 5 个 checkpoint。评测器的误差取决于策略会把世界带到哪些状态；如果另一族策略的失败模式不在训练数据中，例如更激进的接触方式，模型对它的乐观偏差可能更大。
 
-1. 在相同模型和数据下比较 global action token、普通 continuous action embedding、rendered action video 与 scale-aligned action。
-2. 报告各 memory variant 的 raw GB、FLOPs、latency 与 60/120/300 秒 rollout curve。
-3. 拆分 age-dependent corruption 与 self-generated suffix，判断 dream forcing 的主导来源。
-4. 用未参与训练的独立 physics/action scorer 或人工物理审计评估 RL 前后，排除 scorer overfitting。
-5. 单独移除 intervention/recovery data，并按 grasp、contact、insertion、deformable task 报 sim–real false-positive。
-6. 报告模型规模、训练 compute、私有数据量、严格成功率和真机 trial count。
+**成本未披露 → 无法判断是否比真机评测便宜。** 每个片段都要对三个视角做多级 next-scale 生成并解码，强化学习对齐还要为每组输入采样并解码 $K$ 条滚动，而论文没有报告模型规模、训练算力和生成速度（见 4.7 节）。模拟器只有比真机便宜得多才有评测价值，这一点目前无法判断。
 
-## Assumptions and Inductive Biases
+**主线二只报告分项进度 → 严格成功率上的优势未知。** 动作专家的所有真机结果都是 Task Progress，部分完成也计分（见 5.5 节）。在只看最终成败的部署场景中，WALL-SS 相对 π0.5 的优势有多大，没有数据。
 
-### Explicit assumptions
+## 7. 我的判断
 
-- prescribed action 与 RGB 可以通过 timestamp、intrinsics、extrinsics 和 kinematics 精确对齐；
-- 未来状态可由初始观测、task、action history 和有限 visual memory 充分预测；
-- coarse distant history 足以保存 identity、布局、已完成 subgoal 和主要 contact state；
-- 多视角 bundle 可以作为同步 physical state 一起 commit；
-- AR token likelihood 可以作为 visual dynamics 的稳定 RL interface。
+综合来看，这是一篇系统工程完整、评测协议很有价值，但核心设计缺少隔离实验的技术报告。
 
-### Hidden assumptions
+**问题价值：高。** 用世界模型评测策略是一个真实而昂贵的需求。这篇报告最有价值的地方，是没有停在“视频看起来像”，而是用 600 对配对滚动直接检验评测结论，并主动报告了危险方向的错误和它出现的阶段。
 
-- 旧历史的高频细节不会在更晚的接触决策中重新变得重要；
-- 固定 age–scale schedule 对不同任务、速度和 episode length 都合适；
-- initial observation anchor 不会把后来已经变化的布局过度拉回初始状态；
-- action-video projection 中的可见 end-effector path 足以代表造成未来的关键控制；
-- learned scorers 的 synthetic negatives 覆盖了部署中主要的 dynamics failures；
-- 20 个 matched trials 足以稳定估计每个 task–checkpoint cell。
+**新颖性：主要在组合与层级复用。** 各组件都有先例：next-scale 视频生成来自 InfinityStar，近期高精度、远期低精度的记忆在 FramePack 等长视频工作中已有，在自生成历史上训练来自 Self-Forcing 一类工作，对生成器做强化学习有 DDPO 和 RLVR-World，把低维动作变成与像素对齐的条件也见于 WM-DAgger 的 Action2Image。比较新的是两点：把粗尺度 KV 前缀直接当作远期记忆，使记忆压缩不需要任何额外模块；以及在评测器层面按阶段分解偏差的闭环协议。
 
-### Possible shortcuts
+**技术正确性：设计自洽，有两处隐患。** 因果掩码、同步提交和前缀式记忆前后一致，训练与推理使用同一套状态转移，这些都扎实。隐患在于 4.4 节自生成分支的监督目标和 4.5 节只检查机械臂的奖励，两者都可能让接触结局偏向成功（见第 6 章）。
 
-- generator 可能主要跟随渲染到 image plane 的 marker/path，而没有学习完整 robot/object dynamics；
-- task text 与成功 demonstration 相关时，模型可能忽略不符合 task prior 的失败 action；
-- action scorer 可能主要读 gripper 附近 motion，而漏掉液体、接触力或遮挡后的物体状态；
-- identity anchor 可能提高外观一致性，却掩盖真实物体已发生的永久变化；
-- private X2 camera geometry 与测试平台一致，可能使跨相机/跨 embodiment 泛化被高估；
-- Task Progress 是 dense rubric，可能放大部分完成的优势而弱化 terminal failure。
+**实验充分性：系统级证据强，组件级证据弱。** 记忆消融（Fig. 9）和闭环一致性（Table 3）是全文最扎实的两组证据。分尺度动作注入和介入数据这两个核心设计没有消融，Table 1 的对照多数不接收动作，真机比较缺少试验次数和对照的训练细节（见 5.6 节）。正文还有几处说法超出了证据：分布外泛化没有单独的数字，闭环评测被当作强化学习提升的独立检验，真机部分称在这些任务上排名第一，但套环任务落后于 π0.5。
 
-## 关键与非常规结果
+**工程性价比：未知。** 代码已公开，数据管线和按模态路由的设计可以直接借鉴；但模型规模、训练和推理成本都没有报告，无法判断它作为评测器是否划算。
 
-### 1. Full-history 质量仍略高，bounded memory 的贡献是成本可控
+**可迁移性。** 最容易迁移的是闭环评测协议：成对的模型—真机滚动、任务内排序、假阳性率和逐阶段的转移偏差，可以用来评测任何“世界模型当评测器”的方案。前缀式的多尺度记忆适用于任何由粗到细的自回归视频模型。按可用模态路由数据，也适用于标定不全的异构机器人数据。
 
-Figure 9 不是“WALL-SS 在所有线上都第一”。full-history KV 在 trajectory error、boundary error 和 state consistency 上略优，但 memory/attention cost 随 rollout duration 增长。
+**最可能失败的场景**是接触决定成败的任务，再加上训练数据中没出现过的一族策略，两者都会放大乐观偏差（见第 6 章）。
 
-因此正确结论是：time–scale memory 以轻微信息损失换取与总时长无关的预算。论文若没有给出实际 GB/latency，就还不能判断这个 Pareto 点是否足够划算。
+**最关键的缺失实验**是在同样的 600 对闭环协议下，比较几个变体作为评测器的表现：对齐前的监督模型，把分尺度注入换成单个全局动作条件的模型，去掉介入与恢复数据训练的模型；同时加入一族来源不同的策略，例如 π0.5。每个变体都报告排序准确率、假阳性率和接触阶段的转移偏差。这一个实验能同时回答三个问题：哪个组件真正买来了评测保真，强化学习是否让评测更准，校准能否迁移到别的策略。
 
-### 2. 仅有 long-range memory 不够，self-history training 是硬门槛
+**最值得做的下一步**是专门为接触结局训练一个打分器：以回滚重做数据中的成对分支为正负样本，判断夹爪闭合后物体是否真的随之运动，把它加入 4.5 节的奖励，再看接触阶段的假阳性是否下降。如果下降，说明偏差来自奖励没有覆盖接触；如果不降，问题更可能在 4.4 节的训练目标或数据本身。
 
-w/o dream forcing 保留了推理时的 time–scale memory，却在 60 秒内显著退化。这说明 memory 解决“历史还在不在”，dream forcing 解决“模型是否会从带误差的历史继续推理”。
+## 8. 与已有工作的联系
 
-这两者经常被混为一个“长上下文”问题。WALL-SS 的消融表明，增加 context capacity 无法自动修复 teacher-forcing exposure bias。
+WALL-SS 处在“动作条件视频世界模型”和“世界—动作模型策略”两条线的交汇处。
 
-### 3. RL 只优化 visual dynamics，却能改善 action expert
+**与 InfinityStar 和 VAR。** WALL-SS 的视觉生成器直接继承 InfinityStar 的“时间上逐片段、片段内由粗到细”，后者又来自图像生成的 VAR（§2.2）；增量是在这个层级上接入动作、把粗尺度前缀改用作记忆，并用 token 概率做强化学习。Table 1 中的 InfinityStar 一行，就是没有这些改动、也没见过机器人数据的起点。
 
-alignment reward 不看 task success，不更新 action-producing module；但共享已提交 causal state 的 action expert Task Progress 从 64.6 到 69.1。
+**与 Cosmos 3。** [[Video/Cosmos3技术报告|Cosmos 3]] 用自回归与扩散两路子序列和双塔 Mixture-of-Transformers，把视觉语言理解、视频生成、动力学预测和动作生成放进同一个骨干，视频生成走扩散路径；WALL-SS 选择纯自回归，换来显式的 token 概率和天然的流式状态。Cosmos3-Nano 是 Table 1 中唯一给出动作跟随分数的对照，它的 0.044 很可能部分源于动作接口与本文的末端表示不一致（推断）。
 
-这支持一种值得迁移的做法：先让 world state representation 对 action consequence 更自洽，再让 policy 读取它，而不必把所有 reward 直接施加到动作分布上。仍需注意两个 action expert 分别经过共训，因果链没有完全隔离。
+**与 DreamZero。** [[Robot/WAM/DreamZero_Technical_Report|DreamZero]] 是真机对照之一，Task Progress 为 44.1。它在同一个扩散 Transformer 中联合预测视频和动作；作为策略运行时，每执行完一个动作块就能拿到真实观测并写回 KV cache，误差不会无限累积。WALL-SS 作为评测器时没有这种纠正，初始化之后只能依赖自己生成的历史，这正是它需要 dream forcing 和对齐的原因。两者的目标也不同：DreamZero 以策略为目标，WALL-SS 以规定动作下的模拟为目标，动作专家只是第二条线。
 
-### 4. 高相关与危险乐观可以同时成立
+**与 Dreamer 系列。** [[Robot/WAM/DreamerV3_技术报告|DreamerV3]] 和 [[Robot/WAM/DreamerV4_技术报告|Dreamer 4]] 都在世界模型的想象中训练智能体的策略；WALL-SS 强化学习的对象却是世界模型自己，控制器只被评测、不被训练。Dreamer 4 的动力学模型使用 Diffusion Forcing，给每个时间位置设置不同的噪声水平，带噪的版本同时充当后续步骤的历史，这与 dream forcing 的按年龄污染分支思路相近。DreamerV3 在紧凑的潜状态中想象，算得快但看不见；WALL-SS 直接渲染多视角画面，可检查性强，代价是像素级生成和长时误差都更难控制。
 
-sim–real task-level correlation 为 0.93，balanced accuracy 为 0.88，看起来已经很强；但 13.6% 的真实失败被模拟为成功，且错误集中在 contact/insertion。
+**与 WM-DAgger。** [[Robot/WAM/WM-DAgger_论文阅读笔记|WM-DAgger]] 和 WALL-SS 都正面处理策略自己走到的偏离状态，但方向相反：WM-DAgger 用动作条件世界模型合成“偏离后回到专家轨迹”的恢复数据来训练策略，WALL-SS 用真实的介入与回滚数据来训练世界模型。两者都把低维动作变成与像素对齐的条件，但做法不同：WM-DAgger 的相机装在夹爪上，Action2Image 把末端运动编码成逐像素的相机运动条件；WALL-SS 则把末端位姿和夹爪状态作为标记画进各相机的画面。
 
-这改变了 world-model-as-evaluator 的判据：平均 MAE 或 ranking correlation 不足以决定是否能替代真机，必须单独看 optimistic false-positive、失败阶段和最坏任务 regret。
-
-### 5. 失败数据的价值在于打破“action intent = physical effect”
-
-rollback-replay 数据把相近的 task/scene context 配成不同 control branch：missed grasp 不应自动变成成功 lift，drop 后的未来不能从 task instruction 恢复。
-
-这一数据设计与 [[Robot/WAM/WM-DAgger_论文阅读笔记|WM-DAgger]] 的共同点是正面处理 policy-induced OOD state；区别是 WALL-SS 收集真实 intervention/failure transition 来训练 simulator，而 WM-DAgger 用 world model 合成 recovery supervision。
-
-## Independent Assessment
-
-- **Problem value：高。** action-conditioned video 从短 clip 走向可持续、可评估的闭环 simulator，memory、exposure bias 与 sim–real optimism 都是必须正面处理的问题。
-- **Novelty：中高，主要是系统组合和层级复用。** Next-scale generation、KV memory、self-forcing、PPO/GRPO 和 action projection 各有先例；真正有辨识度的是用同一 scale hierarchy 同时组织 future refinement 与 history retention，并利用原生 AR likelihood 做 visual-policy alignment。
-- **Technical soundness：总体自洽。** 因果 mask、action/view 对齐、memory commit 和 train/inference state transition 能对应起来；未披露的 scale schedule、memory budget 和模型配置使实现审计不完整。
-- **Experimental strength：中上。** 60 秒无 GT feedback、受控 memory ablation、visual RL ablation、600 对 sim–real rollout 和 stage-level bias 很有价值；自建 benchmark、私有数据、learned scorer 和不完整真机统计限制外推。
-- **Practicality：潜力高，当前成本未知。** bounded KV 是正确方向，但 next-scale multi-view generation、video decode、scorer rollout 和 RL sampling 仍可能很昂贵；论文没有 latency/throughput/显存数字。
-- **Likely failure modes：** calibration drift、快速相机变化、长期需要精细旧状态、不可逆形变、遮挡接触、液体/柔性物体、force-sensitive insertion、reward-scorer exploitation、anchor-induced stale state，以及 simulator 对失败 policy 的乐观误判。
-
-## Connections
-
-- [[Robot/WAM/DreamerV4_技术报告|Dreamer 4]]：两者都把可扩展生成式 world model 与 RL 接口结合；Dreamer 4 在 imagined world 中优化 agent policy，WALL-SS 在固定 action 下优化 visual dynamics policy，再用真实 sim–real 配对评估 simulator。
-- [[Video/Cosmos3技术报告|Cosmos 3]]：Cosmos 3 用 AR/DM MoT 与 Flow Matching 统一理解、视频、音频和 action；WALL-SS 选择纯 next-scale AR，牺牲 diffusion 表达路径来换显式 likelihood、streaming state 和直接 visual-token RL。
-- [[Robot/WAM/DreamZero_Technical_Report|DreamZero]]：两者都有 video/action 共享表示和真实机器人 action expert；DreamZero 更像联合 video-action policy，WALL-SS 更强调 prescribed-action simulator、bounded memory 与 policy-evaluation calibration。
-- [[Robot/WAM/WM-DAgger_论文阅读笔记|WM-DAgger]]：共同关注 policy 产生的失败/OOD 状态；WALL-SS 用真实 intervention/recovery data 学 dynamics，WM-DAgger 用 world model 生成 recovery data 训练 BC policy。
-- [[Robot/WAM/DreamerV3_技术报告|DreamerV3]]：DreamerV3 用紧凑 RSSM imagination 训练 actor/critic；WALL-SS 用高容量 visual AR 直接渲染未来，具有可检查性但计算成本和像素误差累积更高。
-
-## Open Questions
-
-1. 若 memory budget 固定，age–scale schedule 能否根据任务事件、uncertainty 或 contact state 自适应，而不是只按时间年龄？
-2. visual RL 在独立 scorer、人工物理审计和跨相机测试上是否仍提升，还是只拟合 action/consistency reward 的有限判别线索？
-3. 能否输出 calibrated uncertainty，并在高风险 contact/insertion 时请求真实观测、短 horizon rollout 或物理 simulator 校验？
-4. action-video projection 换成普通 continuous action token 后下降多少？收益来自空间几何先验还是更大的条件带宽？
-5. intervention/recovery 数据的边际价值和数据效率是多少？真实失败数据能否系统降低 0.136 的 optimistic FPR？
-6. 在 5–30 分钟 rollout、场景发生不可逆变化或早期 fine detail 后续重新重要时，coarse distant memory 是否仍可靠？
-7. 作为 policy evaluator，什么 false-positive 上限才足以支持自动 checkpoint promotion？是否应针对真实 failure cost 做非对称 calibration？
-
-## Takeaway
-
-WALL-SS 给长时机器人 world model 一个很实用的拆解：
-
-$$
-\text{Long-horizon reliability}
-\neq
-\text{large context alone}.
-$$
-
-它至少需要：
-
-$$
-\underbrace{\text{state-selective memory}}_{\text{保留什么}}
-+
-\underbrace{\text{self-history training}}_{\text{如何承受自身误差}}
-+
-\underbrace{\text{on-policy alignment}}_{\text{如何修正 rollout 分布}}
-+
-\underbrace{\text{sim–real failure calibration}}_{\text{是否可用于决策}}.
-$$
-
-这篇论文前两项证据较强，第三项有受控提升，第四项则同时暴露了最重要的边界：**world model 可以在平均上很好地排序 policy，却仍在 contact-heavy failure 上系统性过度乐观。**
-
-## 相关笔记
-
-- [[Robot/WAM/DreamerV4_技术报告|Dreamer 4 技术报告]]
-- [[Video/Cosmos3技术报告|Cosmos 3 技术报告]]
-- [[Robot/WAM/DreamZero_Technical_Report|DreamZero 技术报告]]
-- [[Robot/WAM/WM-DAgger_论文阅读笔记|WM-DAgger 论文阅读笔记]]
-- [[Robot/WAM/DreamerV3_技术报告|DreamerV3 技术报告]]
-
-## 来源边界
-
-- 本笔记依据用户提供 PDF 的正文、公式、Figure 1–14、Table 1–3 和参考文献整理。
-- 笔记只纳入 PDF 正文、图表和页面中能够独立定位、验证的信息；无法独立定位的批注不作为论文事实。
-- 所有 leaderboard 与 sim–real 数字均属于论文在 2026-08 的自建数据、评测协议和模型版本；未使用它们推断当前普遍 SOTA。
+**与 π0.5。** [[Robot/VLA/PI/Pi_0.5综述|π0.5]] 是真机比较中最强的对照，也是唯一在套环任务上明显胜过 WALL-SS 的方法。两者都用 flow matching 输出动作块，区别在条件：π0.5 以当前观测和指令为条件，WALL-SS 的动作专家读取世界模型已提交的多片段记忆。5.5 节的结果没有隔离这一差别的作用，因此还不能说明多片段记忆就是 WALL-SS 领先的原因。

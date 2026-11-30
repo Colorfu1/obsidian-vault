@@ -7,12 +7,12 @@
 - [[Video/Wan2.1技术报告|Wan2.1 技术报告]]
   - Topic: Wan2.1、Wan-VAE、video diffusion transformer、Flow Matching、umT5、dense caption、视频数据清洗、Context Parallel、diffusion cache、视频编辑、实时视频和 video-to-audio。
   - Importance: high
-  - Notes: 通用视频基础模型主线入口；优先理解数据 recipe、时空 latent、DiT 训练和系统级加速，再阅读 I2V、编辑、个性化和实时生成扩展。
+  - Notes: 通用视频基础模型主线入口；按基础模型、训练与推理系统、下游扩展三条主线阅读。注意 Wan-Bench 总分第一依赖维度权重，等权平均时与 Sora 基本持平。
 
 - [[Video/Cosmos3技术报告|Cosmos 3 技术报告]]
   - Topic: Cosmos 3、omnimodal world model、Mixture-of-Transformers、统一 AR/扩散 token、clean/noisy 条件配置、6D rotation、action Flow Matching、视频/音频/action 生成、Physical AI、action mid-training、AR–DM temporal gap。
   - Importance: high
-  - Notes: 视频生成 backbone 向全模态 Physical AI 扩展的主线；优先看 MoT、action representation、数据 curriculum 和 action synergy，再与 Wan2.1、DreamZero、Dreamer 4 对照。
+  - Notes: 视频生成 backbone 向全模态 Physical AI 扩展的主线；按统一理解与生成、动作作为模态、数据与评测三条主线阅读，再与 Wan2.1、DreamZero、Dreamer 4 对照。注意部分排行榜第一的统计支持较弱。
 
 ## Related Robotics and World Models
 

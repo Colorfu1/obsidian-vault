@@ -4,7 +4,7 @@ type: paper_note
 topic: robot_online_reinforcement_learning
 status: draft
 importance: high
-updated: 2026-09-04
+updated: 2026-11-30
 tags:
   - smoothrl
   - online-rl
@@ -16,519 +16,329 @@ tags:
 
 # SmoothRL：异步执行中的在线机器人强化学习
 
-> 论文：**SmoothRL: Online Reinforcement Learning During Asynchronous Execution**
->
-> 版本：arXiv:2608.29768v1，2026-08-30。
->
-> 原始文件：`/home/mi/Downloads/SmoothRL.pdf`
->
-> 阅读日期：2026-09-04
+> **论文**：SmoothRL: Online Reinforcement Learning During Asynchronous Execution（arXiv 2026）· [Paper](https://arxiv.org/abs/2608.29768) · [Project](https://www.astribot.com/research/SmoothRL)
+> **作者**：Guang Gao, Yuxuan Nong, Baifu Huang；项目负责人 Jianan Wang（Astribot Team）
+> **任务与设定**：在异步推理、动作分块的真机部署循环中，对冻结的 π0.5 做在线残差强化学习微调；Astribot S1 上的三项真机操作任务；本笔记依据 arXiv v1
+> **阅读日期**：2026-11-30
 
 ## 精简版
 
 ### 一句话结论
 
-SmoothRL 把异步 action-chunk 执行显式写进 off-policy actor-critic：critic 同时读取上一轮已经发出的 committed prefix 与本轮真正执行的 action segment，但 value gradient 只穿过后者，从而让“被 $Q$ 优化的动作”重新等于“机器人实际执行的动作”；这个问题和处理方式都很重要，但论文没有用关键消融或同类在线 RL baseline 隔离验证该机制，现有真机结果更能证明整套系统有效，而不能单独证明 gradient truncation 必不可少。
+SmoothRL 让预训练 VLA 在部署所用的异步推理循环里直接做在线强化学习：固定推理延迟，使每个动作块中真正执行的那一段只由帧号决定，只用这一段更新策略；三个真机任务的成功率大幅提升，但这些异步专用设计本身的作用没有被单独验证。
 
-### 核心方法
+### 来龙去脉
 
-1. **按执行角色切分 action chunk：** 固定推理延迟预算为 $n$ 个 control frames，把 chunk 划为 committed $[0,n)$、execution $[n,2n)$ 和 discarded $[2n,H)$ 三段。
-2. **critic 看完整因果动作，actor 只优化已执行动作：** $Q$ 读取 committed 与 execution 两段，保证 TD reward 与动作条件对应，也把 in-flight action 纳入并发决策状态；反向传播时对 committed 段 stop-gradient，并完全排除 discarded 段。
-3. **冻结 VLA，只学习轻量 residual RL 分支：** 当前实现以任务微调后的 $\pi_{0.5}$ 为 base policy，附加 TD3/REDQ 风格 actor-critic，在 raw action space 预测有界修正。
-4. **把连续性写进 actor loss：** 除最大化 $Q$ 和 BC anchor 外，还对 action chunk 的速度、加速度和 jerk 加惩罚，避免 RL 修正破坏跨 chunk 连续性。
-5. **在线吸收人类纠正：** absolute intervention 直接替换 policy action，residual intervention 在 policy action 上加人类 correction；实际发出的动作既进入 critic transition，也作为 intervention chunk 的 BC target。
+**问题。** 把预训练的视觉-语言-动作模型（VLA）部署到真机做精细或动态操作，要同时做到两件事：成功率足够高，这需要在线强化学习补上模仿学习留下的最后一段精度；动作平滑实时，这需要让大模型的推理与动作执行重叠进行，即异步推理。在抛掷这类任务里，机器人只要在两段动作的交界处停顿一下，摆臂就会失速，所以两者缺一不可。
 
-![Figure 2：异步执行下的 chunk 角色切分](SmoothRL_论文阅读笔记-assets/figure-2-chunk-partition.png)
+**瓶颈。** 现有的在线 RL 微调（如 RLT）用 critic 对动作的梯度直接更新策略，但都假设每段动作生成后完整执行。异步执行下，一段新生成的动作只有中间一部分真正下发：开头几帧在推理期间已由上一段执行，结尾几帧会被下一段覆盖。直接套用同步方法，梯度会流过从未执行的动作，critic 也不知道还在执行的上一段动作是什么。作者认为根因在于，目标函数里没有“哪段动作真正进入了环境”这个变量。
 
-**读图：** 一个新 chunk 在完成推理时，其前缀对应的时间已经被上一 chunk 执行；下一次推理完成后，它的后缀又会被更新 chunk 覆盖。固定预算把随机边界变成 $[0,n)$、$[n,2n)$ 和 $[2n,H)$，使 frame-indexed gradient truncation 可实现。
+**洞察。** 哪一段被执行，是由推理调度决定的，而不是由环境决定的。只要把每次推理固定在 $n$ 帧的延迟预算内，三个区域就只取决于帧号，RL 目标就可以直接写在实际执行的动作上。
 
-### 关键结果
+**做法。** SmoothRL 沿用 RLT 的骨架：冻结的 π0.5 给出参考动作，一个小网络在其上加有界修正。在此之上，三个区域各有分工：只有真正执行的第 $n$ 到 $2n$ 帧接收梯度，已经下发的前 $n$ 帧作为 critic 的额外输入，让 critic 与产生奖励的动作对应，也知道正在执行的动作是什么。推高价值会破坏从示教继承来的平滑性，所以损失里又加了速度、加速度和急动度惩罚。训练时的 rollout 跑与部署相同的异步循环，人工干预直接改写下发的动作并成为监督目标。
 
-- **真实机器人成功率提升很大，但统计规模很小。** 250 个累计 rollout episodes 后，dynamic tossing 从 39% 提升到 94%，pen capping 从 8% 到 83%，box opening 从 30% 到 90%（Figure 7 / Table 1，p.19–20）。不过三个任务分别只在 18、12、10 个配置上各评一次，且每个任务只有一次 RL run。
-- **学习并不保证单调。** Box opening 在 150 episodes 时从 base policy 的 30% 降到 20%，200 episodes 回到 40%，250 episodes 才升到 90%（Figure 7）。这说明真实机器人 exploration 或 critic/actor 早期偏移可能先损害已有能力。
-- **“人直接控制”反而不如“人在 base policy 上做残差修正”。** 对 dynamic tossing 的最远 bin 配置，VR absolute teleoperation 约 30% 成功，而 residual intervention 约 80%（Sec. 4.3，p.17–18）；动态任务中，保留 pretrained chunk 的速度轮廓比让人重新控制整条轨迹更可靠。
-- **平滑性结果只来自一个 rollout。** Figure 1 报告 online RL 相比 base policy 的 RMS acceleration 和 jerk 分别降低 52% 与 47%，但这是一次 autonomous throwing rollout，没有多 episode 方差或 smoothness ablation。
+**证据。** 每个任务训练一次、约 250 个回合后，动态抛掷、套笔帽和开箱的成功率分别从冻结基础策略的 39%、8%、30% 升到 94%、83%、90%（Table 1）；按每个检查点 10–18 次评测估算，三处提升都超出了评测噪声。在抛掷最远的目标上，操作员用残差方式干预的成功率约 80%，用 VR 直接遥操作只有约 30%（§4.3）。但除了基础策略之外没有任何对照，梯度截断等设计各值多少都没有消融，平滑性也只有一次 rollout 中加速度降低 52%、急动度降低 47% 的记录（Fig. 1）。
 
-### 主要限制
+**边界。** 证据只说明“在异步循环里做残差 RL 并配合人工干预”有效，梯度截断等异步专用设计的必要性仍停留在论证，而且评测构型就是训练构型。方法上，修正量被限制在基础策略附近 0.05 的邻域内，所以它只能补最后一段精度，不能纠正基础策略的大偏差。
 
-- 没有比较 naive full-chunk value gradient、只看 execution region 的 critic、无 smoothness regularizer、同步在线 RL、RLT/GR-RL/RECAP 等关键 baseline，无法把收益归因给论文最核心的异步目标设计。
-- 每任务仅一次训练，checkpoint 评测只有 10–18 episodes；初始状态配置与 online fine-tuning 使用的配置相同，没有置信区间、独立 seed 或 OOD pose/task 评测。
-- 人类负责终止、二值 reward 标注、维持成功/失败平衡并在必要时 intervention，但论文没有披露 intervention 数量、比例和人工时长；无法分离 RL、在线 BC 和人工数据选择的贡献。
-- 固定 latency budget 要求每次 inference 都在预算内完成；一旦 latency spike 超时，chunk handover 与训练目标的时间对齐会失效。
-- 当前 residual actor 只能读取 frozen $\pi_{0.5}$ 的表示，并在半径 0.05 的局部动作邻域内修改；它适合修正系统性毫米级偏差，不足以补回 base policy 缺失的感知或全新行为。
+![Figure 3: SmoothRL framework](SmoothRL_论文阅读笔记-assets/figure-3-framework.png)
+
+整体流程：冻结的 π0.5 提供特征和参考动作，actor 输出有界修正，critic 读入前 $2n$ 帧而只有后 $n$ 帧接收梯度，读图说明见第 3 章。
 
 ### Takeaway
 
-> 异步控制中的核心 RL 问题不是“chunk 如何生成”，而是**训练目标究竟在评价并更新哪一段真实执行过的动作**。先把 generated、committed、executed、discarded action 的身份对齐，再谈 value learning 和 smoothness；但这种目标修正是否真的带来收益，必须用 naive-gradient 与同步/异步对照实验验证。
+> 异步部署时，“策略生成的动作”和“机器人执行的动作”不是同一个东西，在线 RL 的目标应当写在后者上：critic 以产生奖励的全部已执行动作为条件，actor 只对既由自己生成、又真正执行的那一段求梯度。这条原则形式上很干净，但它值多少性能，还需要一个“不这样做会怎样”的对照来回答。
 
 ---
 
-## 完整版
+## 1. 背景与问题
 
-### Metadata
+SmoothRL 要解决的是：一个已经用示教数据微调好的 VLA 部署到真机之后，怎样一边按部署方式运行，一边用在线强化学习继续提高成功率。本文的机器人是 Astribot S1，一台有 25 个自由度的双臂移动机器人。基础策略是 Physical Intelligence 的 π0.5，每个任务各自用遥操作示教微调后冻结。策略读取头部和左右腕部三路 224×224 图像以及关节状态，以 30 Hz 输出 31 维动作，包括左右臂和躯干末端的笛卡尔增量位姿、两个夹爪指令和两个头部关节指令；RL 部分只修改其中 20 维手臂动作（§4.1）。来自外部的监督只有两种：操作员在回合结束时给出的 0/1 成功奖励，以及训练中的人工干预（§3.4、§4.3）。评价指标是在一组固定初始构型上的成功率（§4.4）。
 
-- **Authors:** Guang Gao、Yuxuan Nong、Baifu Huang；Project Lead：Jianan Wang；署名 Astribot Team。
-- **Venue / year:** arXiv technical report，2026。
-- **Paper:** [arXiv:2608.29768](https://arxiv.org/abs/2608.29768)
-- **Project page:** [SmoothRL](https://www.astribot.com/research/SmoothRL)
-- **Code:** PDF 未给出代码仓库。
-- **Task and setting:** 在 action chunking 与异步推理的真实机器人部署循环中，对预训练 VLA 做 sample-efficient online RL adaptation。
-- **Base policy:** 按任务监督微调的 $\pi_{0.5}$；base policy 冻结，只训练轻量 residual actor-critic。
-- **Reading source:** `/home/mi/Downloads/SmoothRL.pdf`
-- **Reading date:** 2026-09-04
-- **Source boundary:** 下文用“论文事实”“分析推断”“待验证”区分 PDF 直接证据、基于证据的判断与论文没有回答的问题。
+这个问题同时有两个要求（§1）。第一是可靠。三个任务的误差容限在毫米到厘米级，用 500–1,500 条示教微调的 π0.5 成功率只有 8%–39%，需要在线 RL 补上最后一段精度（§4.4、§4.5）。第二是平滑实时。π0.5 这类大模型一次前向要几十到几百毫秒（§2.1）；如果每生成一段动作都要等推理结束，机器人就会在段与段的交界处停顿。在抛掷任务里，这一停会让正在加速的手臂几乎静止，剩下的摆动来不及恢复所需的出手速度（§4.2）。
 
-### One-sentence Verdict
+要理解后文，需要先交代现代 VLA 的部署方式。这类模型一次输出未来 $H$ 帧的一段动作，称为动作块（action chunk）；执行其中一部分后，再根据新观测重新生成，这种做法叫滚动时域（receding horizon）执行。同步执行时，机器人每执行完一段就停下来等下一次推理。异步执行让推理与执行重叠：机器人继续执行当前动作块，后台同时生成下一个，新块一到就立即接管（§3.1）。异步执行隐藏了延迟，但新块是根据推理开始时的旧观测生成的，不知道推理期间机器人实际执行了什么，所以两块的交界处可能出现速度或加速度的跳变（§2.1）。
 
-> SmoothRL 正确抓住了一个容易被部署系统掩盖的目标错位：异步生成的 action chunk 大部分并不是当前 policy 真正执行的动作，因此不能让这些动作污染 value gradient；其固定时序切分和 concurrent-state augmentation 在形式上自洽，整套 residual online RL 也能在三项真机任务上工作，但缺少机制消融、强 baseline、重复实验和 held-out 配置，使论文目前更像有价值的系统 formulation 与可行性验证，而不是完成因果归因的算法证据。
+现有的补救有两类（§2.1）。一类是动作块拼接（chunk stitching），代表是实时分块 RTC：约束新块开头几帧与已经下发的动作一致，只让后面的部分自由生成。它的训练时版本 TT-RTC 让策略在训练时就以这段已下发的前缀为条件，[[Robot/VLA/PI/Pi0_7_technical_report|π0.7 技术报告]]笔记的 RTC 一节有详细推导。另一类是轨迹混合（trajectory blending）：同一时刻有多个动作块的重叠预测时，按衰减权重加权平均，ACT 的时间集成就属于这一类（见 [[Robot/VLA/ALOHA与ACT完整笔记|ALOHA 与 ACT]] 笔记）。两类方法都能消除跳变，区别在于实际执行的动作何时确定：拼接在策略输出时就确定了，混合要等多个动作块都生成之后才确定。作者指出，这个区别对模仿学习和离线 RL 无关紧要，对在线 RL 却是决定性的（§2.1），原因见第 2 章。
 
-### Key Figures
+最后是在线 RL 这一侧的背景。off-policy actor-critic 交替做两件事：critic 用回放缓存（replay buffer）中的转移拟合动作价值函数 $Q(s,a)$，回归目标是贝尔曼方程右侧的时序差分（TD）目标（Eq. 1）；actor 再更新策略，让 $Q$ 变大。在连续动作空间里，让 $Q$ 变大有两条路（§3.2）。一条不对动作求导，例如在候选动作中挑 $Q$ 最高的、按优势加权模仿，或在潜空间里引导生成。另一条是值梯度（value gradient）路线：对确定性策略 $a=\pi_\theta(s)$，把 $Q$ 对动作的梯度沿策略网络反传到参数，
 
-#### Figure 1：成功动作不等于平滑动作
+$$
+\nabla_\theta J=\mathbb E\Big[\nabla_a Q(s,a)\big|_{a=\pi_\theta(s)}\cdot\nabla_\theta\pi_\theta(s)\Big]
+$$
 
-![Figure 1：投掷任务与动作导数](SmoothRL_论文阅读笔记-assets/figure-1-smooth-motion.png)
+这个梯度直接告诉策略“动作往哪个方向改，$Q$ 会更高”（Eq. 2）。DDPG、TD3 和 SAC 都属于这一路线，[[RL/SAC_PPO_compare|SAC vs PPO]] 笔记对比了它与 PPO 似然比梯度的区别。值梯度有一个前提，后文会反复用到：被求导的那个动作必须是策略的输出，并且真的进入了环境。
 
-**论文事实：** 作者在一次 autonomous throwing rollout 中，按 action chunk 统计右末端 XYZ 运动的 RMS velocity、acceleration 和 jerk；online RL 的 acceleration 与 jerk 比 base policy 低 52% 和 47%。
+## 2. 现有方法为什么不够
 
-**证据边界：** 图中没有绝对数值、多个 episode、误差条或“去掉 smoothness loss”的对照，因此它只能展示一个代表性平滑轨迹，不能证明 SmoothRL 普遍降低 jerk，也不能区分收益来自异步执行、BC anchor 还是显式导数正则。
+与本文最接近、也最公平的基线，是同步执行下的在线值梯度方法，代表是 RLT（§2.3）。RLT 冻结一个预训练 VLA，为它加一个可学习的 RL token，用来压缩 VLA 的内部表示；一个小型 actor 以这个表示和 VLA 给出的参考动作块为输入，按 TD3 式的 off-policy 目标更新，再加一个行为克隆（BC）正则项，把学习限制在参考动作附近的局部修正。EXPO-FT、各种逐步残差 RL，以及用伴随匹配把 $\nabla_aQ$ 传进流匹配策略的 LWD，也都走值梯度路线（§2.3）。RLT 这类块级方法以动作块为 RL 的基本单位：把整块看作一个动作，用跨块的 TD 备份训练 critic，
 
-#### Figure 2：committed / execution / discarded 三段
+$$
+Q(s_t,a_{t:t+H})\leftarrow r_t+\gamma^{H}\,Q\big(s_{t+H},\pi(s_{t+H})\big)
+$$
 
-![Figure 2：异步 action chunk 的三种执行角色](SmoothRL_论文阅读笔记-assets/figure-2-chunk-partition.png)
+其中 $r_t$ 是执行这一块期间累积的折扣奖励（Eq. 3）。作者称这种跨块（chunk-skip）备份无偏，因为 critic 以产生这段奖励的完整动作序列为条件（§3.2）。这些方法的共同前提是同步执行：每一块生成后完整执行，块的哪一部分进入环境从来不是问题（§2.3）。
 
-**论文事实：** variable latency 下，chunk $k$ 的 committed 长度 $d_k$ 由本次推理时长决定，execution 长度 $c_k$ 由下一次推理时长决定，两者在生成时并不同时可知。作者把推理调度固定到 $n$ frames，使 $d_k=c_k=n$。
+把这类方法放进异步循环，问题出在“部分执行”上。一个新生成的动作块只有中间一段真正下发给机器人（§3.1）。开头一段对应它自己推理期间已经流逝的时间，这些帧早已由上一块的动作执行，称为承诺区（committed region）。中间一段是它作为最新输出、直到下一块到来之前被执行的部分，称为执行区（execution region）。剩下的会被下一块覆盖、永远不会执行，称为丢弃区（discarded region）。承诺区的长度由本次推理的延迟决定，执行区的长度由下一次推理的延迟决定，生成动作块时两者都未知（§3.1）。
 
-**读图：** 当前 chunk 的 committed 区域只是“对上一轮已发动作的重述”，execution 区域才真正进入机器人，discarded 区域会在到达执行时间前被下一 chunk 覆盖。三段在 tensor 中都可能存在，但只有中段同时拥有 policy-output 身份和 environment-action 身份。
+于是同步方法的目标在异步下出现三处错位（§1、§3.3）。第一，$\nabla_aQ$ 会流过从未执行的动作，策略参数被一些没有后果的动作更新。第二，产生这段奖励的动作包含上一块的承诺区动作，而不只是当前策略的输出，critic 的条件与奖励对不上。第三，执行区并不从生成时的状态 $s_t$ 开始起作用，而是要等承诺区那几帧执行完才开始，这几帧由仍在执行的上一块控制；只以 $(s_t,a)$ 为条件的 critic，等于对回放缓存中各种旧策略留下的“在途动作”取了平均（§3.3）。作者把根因归结为：同步 RL 的目标中没有“哪段动作真正进入了环境”这个变量；而值梯度路线必须在被执行的动作上求导，所以只能在目标函数里消除这种污染，不能指望执行调度去回避它（§1）。
 
-#### Figure 3：SmoothRL 的实际 instantiation
+能不能绕开这个问题？作者把可靠且平滑的部署拆成三个条件（§1）：在线，即策略从自己当前产生的数据中改进；异步，即推理延迟不限制控制频率；值梯度，即 $\nabla_aQ$ 直接更新策略参数。作者认为，现有的绕开方式各自放弃了其中一个条件。放弃在线的是离线 RL：χ0 和 π\*0.6 的 RECAP 用单独的价值模型估计优势，再通过加权或条件化影响策略，学习在部署之外分轮进行，所以部署可以自由地异步；CO-RFT 也离线做块级 Q 学习，部署却是同步的（§2.2）。同一类方法里两种部署方式并存，说明对离线 RL 而言，异步只是推理调度的选项，不改变学习信号。放弃值梯度的代表是 GR-RL，它在冻结扩散策略的潜噪声空间里做在线 RL。部分执行带来的价值误差只会改变选中哪个潜变量，冻结的解码器保证输出仍在预训练分布内；这把误差兜住了，也把改进上限锁在了解码器的表达能力内，而且人工干预的动作必须先反推回潜空间，才能当回归目标（§2.4）。至于先同步训练、再异步部署，作者认为这会让策略在与测试时不同的动力学下被优化（§1），但论文没有用实验量化这种错配。
 
-![Figure 3：异步 rollout、buffer 与 residual online RL](SmoothRL_论文阅读笔记-assets/figure-3-framework.png)
+轨迹混合也帮不上忙。在线 RL 要求 $Q$ 被评估的动作恰好就是机器人执行的动作，作者称之为一致性（agreement）；同时这个动作要有一条可微路径回到策略参数，即可微性（differentiability）（§3.3）。拼接在输出前就确定了动作，天然满足两者；混合后的动作是多个块的加权和，要同时满足两者需要额外建模（§2.1、§3.3）。
 
-**论文事实：** frozen VLA 产生内部 feature 和 reference action chunk；attached actor 在 raw action space 给出 bounded correction；critic 读取实际 committed action 与 actor execution action；rollout 与更新过程并行运行，共享 replay buffer 和模型参数。
+作者由此提出的出发点是“在部署中强化”（Reinforce in Deployment）：在线 RL 就在部署所用的同一个异步循环里进行，并把异步调度当作目标函数中的一个已知约束（§1、§3.3）。
 
-**证据边界：** 论文声称 gradient truncation 原则可用于 end-to-end generative policy fine-tuning，但实验只验证了 frozen VLA + 小型 residual MLP，不能据此确认它对完整 diffusion/flow policy 参数同样稳定。
+## 3. 核心洞察与整体思路
 
-#### Figure 4：两种 human intervention
+作者的洞察是：一个动作块的哪一段会被执行，不是由环境决定的，而是由推理调度决定的。只要把调度变成确定性的，“执行了哪段”就成了生成动作块时已知的量，RL 目标可以直接写在实际执行的动作上（§3.1、§3.3）。具体做法是给推理设一个固定的延迟预算 $n$ 帧，三个区域就只取决于帧号：承诺区 $[0,n)$、执行区 $[n,2n)$、丢弃区 $[2n,H)$。
 
-![Figure 4：absolute 与 residual intervention](SmoothRL_论文阅读笔记-assets/figure-4-intervention.png)
+有了固定的帧号边界，第 2 章的三处错位各有对应的处理。值梯度只对执行区求，因为只有这一段既是策略输出、又真正进入了环境。critic 的输入加上实际下发的承诺区，让它的条件与奖励对应，同时把在途动作纳入状态。丢弃区完全不进入目标。训练时的 rollout 也跑同一个异步循环，保证回放缓存里记录的是相同时序下实际执行的动作（§1）。
 
-**论文事实：** absolute intervention 丢弃 actor output，直接执行 VR teleoperation chunk；residual intervention 则把手柄 correction 加到 actor output。两者下游都记录实际 issued action，并把 intervened execution segment 当作 BC target。
+相对 RLT，SmoothRL 保留了骨架：冻结的 π0.5 提供 RL token 和参考动作块，一个小型 MLP actor 预测有界的残差修正，critic 按 TD3 式目标训练，actor 带 BC 正则（§3.4）。改动的是目标的时间结构：目标只定义在动作块的前 $2n$ 帧，critic 读入承诺区与执行区两段，梯度只穿过执行区，TD 备份跨 $2n$ 帧。另外新增了三样东西：对速度、加速度和急动度的平滑惩罚，用 REDQ 式 critic 集成代替 TD3 的一对 critic，以及在原始动作空间里的两种人工干预方式（§3.4）。
 
-**分析推断：** residual intervention 相当于把人类控制限制在 pretrained policy 的局部 tangent space：操作者只纠偏，不必重新产生动态轨迹。这解释了它在投掷任务上的优势，也说明该方式依赖 base policy 已经提供正确的运动 primitive。
+下图是这个实例的整体数据流。读图时关注两点：critic 看到完整的 $[t,t+2n)$，actor 只在 $[t+n,t+2n)$ 这一段接收梯度；人工干预改写的是实际下发的动作，与策略输出处在同一个动作空间。
 
-#### Figure 7：单次训练过程中的成功率
+![Figure 3: SmoothRL framework](SmoothRL_论文阅读笔记-assets/figure-3-framework.png)
 
-![Figure 7：三项任务的 online interaction learning curves](SmoothRL_论文阅读笔记-assets/figure-7-learning-curves.png)
+**读图：** 左下是冻结的基础策略：图像、语言和已下发的动作输入 VLA，编码器从内部表示中压缩出特征 $z_t$，VLA 同时输出参考动作块 $\bar a_{t:t+2n}$。右侧是在线 RL 部分：actor 以 $[z_t,s_t,\bar a_{t:t+2n}]$ 为输入，输出加在参考动作上的有界修正；critic 输出 $Q(s_t,a_{t:t+n},a_{t+n:t+2n})$。中间 “Update” 小图里，$[t,t+n)$ 一段标着雪花，表示不接收梯度，$[t+n,t+2n)$ 一段标着火焰，表示接收梯度。上方是异步执行的时间轴，红色段表示人工干预接管时下发的动作，实际执行的数据写入左上的回放缓存。这是结构示意图，不能说明方法有效。
 
-**论文事实：** nonzero checkpoints 来自每个任务的一次 RL run，折线只为可视化连接。不同任务每个点的评测 episode 数分别为 18、12 和 10。
+第 4 章按“先固定时序，再写目标，再处理目标引出的问题”的顺序展开：4.1 怎样用固定延迟预算把执行边界变成帧号；4.2 actor 为什么只在执行区接收梯度；4.3 critic 为什么仍要读入承诺区，以及 TD 备份怎样跨 $2n$ 帧；4.4 值梯度破坏平滑性之后怎样补回来；4.5 数据怎样在同一个异步循环里采集和使用；4.6 人工干预怎样直接变成训练数据；4.7 汇总训练与部署流程。
 
-**证据边界：** 纵轴看起来是平滑百分比，但最小粒度分别约为 5.6、8.3 和 10 percentage points；例如 box opening 的 90% 实际对应 10 次中的 9 次成功。
+## 4. 方法：每一步为什么这样设计
 
-### Problem and Baseline
+### 4.1 固定延迟预算：把执行边界变成帧号
 
-#### 1. 部署中的目标错位
+整个方法的前提，是知道一个动作块里哪些帧会被执行。真实部署中推理延迟每次都在波动：第 $k$ 块的承诺区长度 $d_k$ 取决于它自己的推理时间，执行区长度 $c_k$ 取决于第 $k+1$ 块的推理时间，两者独立波动，生成第 $k$ 块时都不知道（§3.1）。作者没有去建模这种随机性，而是直接消除它。
 
-同步 chunk execution 的朴素流程是：
+做法是估计推理时间的上界 $n$，强制一个定时调度：每个动作块都在它第一个要执行的帧到来之前 $n$ 个控制步发出请求；推理若提前完成，系统就等待，保证交接总在预定时刻发生（§3.1）。于是 $d_k=c_k=n$，对任意 $H\ge 2n$，承诺区是 $[0,n)$，执行区是 $[n,2n)$，丢弃区是 $[2n,H)$。下图对比了延迟波动和固定预算两种情况。
+
+![Figure 2: chunk role partition](SmoothRL_论文阅读笔记-assets/figure-2-chunk-partition.png)
+
+**读图：** (a) 延迟波动时，每一块的承诺区 $d_k$ 和执行区 $c_k$ 都不一样，由前后两次推理分别决定。(b) 固定预算 $n$ 之后，每一块都在同样的帧号窗口 $[n,2n)$ 内执行；白格是承诺区，紫格是执行区，虚线灰格是丢弃区。注意第 $k+1$ 块的承诺区恰好与第 $k$ 块的执行区重合，这是 4.3 节能把承诺区当作在途动作记录下来的原因。
+
+本文的系统以 30 Hz 控制、5 Hz 请求推理，每 200 ms 到达一个新块，对应 $n=6$ 帧；π0.5 每次预测 $H=32$ 帧，所以承诺区和执行区共占 12 帧，其余 20 帧是丢弃区（§4.1）。也就是说，基础策略每次生成的 32 帧里，只有 6 帧会作为这一块自己的输出被执行。
+
+这个设计的代价是观测的新鲜度。推理实际耗时与预算 $n$ 之间的空余被换成了等待，而不是用来获取更新的观测；作为交换，每一块都在只由帧号决定的同一窗口内执行（§3.1）。由此引入一个隐含假设：每次推理都能在 $n$ 帧内完成。论文没有报告 π0.5 在这台机器上的推理时间分布；这一假设失效的后果见第 6 章。
+
+### 4.2 只让值梯度穿过执行区
+
+边界固定之后，就可以写出策略的目标。记 $\tilde a_{[0,n)}$ 为当前块承诺区内机器人实际执行的动作，它们由上一块发出，在这里被当作固定量，不论它们是怎样产生的（§3.3）。目标是
+
+$$
+\max_\theta\ \mathbb E\Big[Q\big(s,\ \tilde a_{[0,n)},\ \pi_\theta(s)_{[n,2n)}\big)\Big]
+\qquad\text{s.t.}\qquad
+\big(\tilde a_{[0,n)},\ \pi_\theta(s)_{[n,2n)}\big)\in\mathcal E
+$$
+
+其中 $\pi_\theta(s)_{[n,2n)}$ 是策略输出落在执行区的部分，$\mathcal E$ 是 $[0,2n)$ 上机器人物理上可执行的动作块集合（Eq. 4）。可执行性是整段的性质：一个块要在两个区域内各自有效，并且在第 $n$ 帧的交界处保持连续（§3.3）。丢弃区落在有效执行范围之外，完全不进入目标。
+
+值梯度只对执行区计算，即 $\nabla_aQ$ 只对 $a_{[n,2n)}$ 求（§3.3）。理由是承诺区对当前策略没有有效的环境反馈：这些帧的动作已由上一块发出，当前策略对它们的预测会被覆盖，与当前参数之间不存在有效的梯度路径。截断之后有一个关键的恒等关系：接收值梯度的这段动作，既是策略的输出，又是环境实际执行的动作，因此第 2 章所说的一致性和可微性同时成立，梯度对策略参数是良定义的（§3.3）。截断只作用在梯度路径上，critic 仍然读入完整的 $[0,2n)$。
+
+为什么必须以动作块而不是单个控制步为 RL 的基本单位？作者的理由是，逐步表述中的动作没有“块内帧号”，无法写出“只对块内某一段求梯度”这种目标（§2.3）。实例中，actor 只输出前 $2n=12$ 帧，丢弃区干脆不生成（§3.4）。
+
+### 4.3 critic 读入完整的 $[0,2n)$：奖励对应与在途动作
+
+梯度只穿过执行区，但 critic 不能只看执行区。作者给出两个理由（§1、§3.3）。
+
+第一个理由是奖励对应。TD 备份要无偏，critic 必须以实际产生这段奖励的动作序列为条件。现在一条转移覆盖 $[0,2n)$：先执行承诺区 $\tilde a_{[0,n)}$，再执行执行区 $a_{[n,2n)}$。所以 Eq. 3 的跨块备份被限制在同一跨度上，奖励累积 $2n$ 帧，自举状态是 $s_{t+2n}$，折扣指数是 $2n$（§3.3）。
+
+第二个理由是并发决策。第 2 章的第三处错位说明，执行区要等承诺区那 $n$ 帧执行完才开始起作用，这些帧由仍在执行的上一块控制，所以这是一个并发决策问题。研究并发控制的 Thinking While Moving 一文指出，这种情形需要把两样东西加进状态：当前在途的动作，以及它还要多久执行完（§3.3）。在 SmoothRL 中，后者被延迟预算固定为常数 $n$；前者恰好就是承诺区。动作块拼接保证新块的承诺区与上一块已下发的动作完全一致，所以只要把实际下发的动作记录下来，就能免费而精确地得到这份状态增广（§3.3）。
+
+实例中，critic 是每个隐层都带 LayerNorm 的 MLP，输入为 $[z_t,s_t,\tilde a_{[0,n)},a_{[n,2n)}]$，输出一个标量（§3.4）。目标值的构造沿用 TD3：目标 actor 输出的动作块加上截断高斯噪声，再在多个 critic 的估计中取最小值。这两步都是为了抑制 critic 的高估，因为值梯度会主动寻找 critic 估高了的动作。与 TD3 不同的是，固定的一对 critic 换成了 REDQ 式的 $N$ 个独立 critic，每次从目标 critic 中随机抽一个子集 $\mathcal M$ 取最小值（§3.4，Algorithm 1）：
+
+$$
+y=r+\gamma^{2n}\min_{i\in\mathcal M}Q_{\phi_i^-}\big(z',s',\tilde a'_{[0,n)},a'_{[n,2n)}\big),\qquad a'=\pi_{\theta^-}(z',s',\bar a')+\epsilon
+$$
+
+带撇号的量属于自举状态 $s_{t+2n}$，其中 $\tilde a'_{[0,n)}$ 是那一刻的在途动作；$\theta^-$ 和 $\phi_i^-$ 是软更新的目标网络，$\epsilon$ 是截断高斯噪声。论文没有报告 $N$、$\mathcal M$ 的大小和折扣因子 $\gamma$。
+
+我的判断：作者称这种备份无偏，就奖励这一项而言是成立的，因为 $[t,t+2n)$ 内的动作完全由 $\tilde a_{[0,n)}$ 和 $a_{[n,2n)}$ 决定。但按 Algorithm 1，决策每 $n$ 帧发生一次，每条转移却跨 $2n$ 帧，相邻转移互相重叠；自举状态中的在途动作 $\tilde a'_{[0,n)}$ 是中间那次决策（时刻 $t+n$）由当时的行为策略或操作员给出的，直接从回放缓存中取用。所以目标值相当于“中间一次决策沿用行为策略，之后才用当前策略”，与 off-policy 设定下多步回报的偏差同类。残差修正很小、回放数据较新时，这个偏差可能不大；但在人工接管频繁的回合里，目标中的在途动作来自人，而不是当前策略。论文没有讨论这一点。
+
+### 4.4 平滑约束：值梯度会破坏继承来的平滑性
+
+目标和 critic 都有了，还剩一个由值梯度本身带来的问题。预训练策略的平滑性来自示教数据，而不是被显式约束出来的；一旦值目标在执行区上推高 $Q$，这种平滑性就不再有保证（§3.3）。所以作者把连续性作为显式约束重新加回目标，这就是 Eq. 4 中的可执行集合 $\mathcal E$：优化只在 $\mathcal E$ 内搜索，平滑的责任交还给策略本身（§3.3）。
+
+实例中，actor 与 critic 结构相同，以 $[z_t,s_t,\bar a_{t:t+2n}]$ 为输入，输出长度为 $2n$ 的动作块。论文用的是残差模式：网络预测一个有界修正，加到参考动作块上得到最终动作（§3.4）。actor 的损失有三项：
+
+$$
+\mathcal L_{\text{actor}}=-Q\big(z,s,\operatorname{sg}[\tilde a_{[0,n)}],a_{[n,2n)}\big)+w_{\text{bc}}\big\|a-a^{\text{target}}\big\|^2_{[0,2n)}+w_{\text{smooth}}\sum_{k=1}^{3}w_k\big\|\Delta^k a\big\|^2_{[0,2n)}
+$$
+
+第一项是值项，$\operatorname{sg}[\cdot]$ 表示停止梯度：完整动作块都送进 $Q$，但对 $\theta$ 的梯度只经过执行区（Eq. 5）。第二项是 BC 锚点。TD3+BC 是一种离线 RL 方法，它在 actor 损失上加一项对数据集动作的回归，防止策略跑出数据分布；这里沿用这个思路，但锚定的是基础策略的参考动作，被人工干预过的块则锚定人发出的动作（4.6 节）。第三项是这篇论文特有的平滑项：作者用逐帧的速度、加速度和急动度上界来刻画 $\mathcal E$，再把“属于 $\mathcal E$”这个约束松弛成对一到三阶差分 $\Delta^k a$ 的惩罚，$w_{\text{smooth}}$ 是总权重，$w_k$ 是各阶的相对权重（§3.4）。松弛后的惩罚作用在所有差分的幅度上，而不只是超出上界的部分；$w_{\text{bc}}$、$w_{\text{smooth}}$ 和 $w_k$ 的取值论文都没有报告。
+
+修正量的上界设为 0.05，作者的理由是预训练策略已经接近成功，只需要小幅修正（§4.3）。论文没有说明这个数对应什么动作单位或归一化方式，也没有比较其他取值。这个上界与 BC 锚点一起，把 actor 限制在参考动作附近的邻域里：它让在线训练稳定，也给改进设了上限，第 6 章会回到这一点。
+
+作者还说 actor 也以承诺区为条件，但理由与 critic 不同：承诺区和执行区在第 $n$ 帧相接，候选动作块必须知道自己要接续哪条轨迹（§3.3）。按 Algorithm 1，actor 的直接输入并不包含 $\tilde a_{[0,n)}$。我的理解是，这一条件经由参考动作块间接实现：基础策略在 TT-RTC 下运行，生成 $\bar a$ 时以已下发的承诺区为条件（Algorithm 1 第 4–5 行，§3.4）。
+
+### 4.5 数据：在同一个异步循环里采集与更新
+
+目标和损失都是相对 4.1 节的时序模型定义的，所以训练数据也必须在同样的执行语义下采集（§3.3）。作者让异步循环在训练 rollout 中运行，而不只在部署时运行，回放缓存因此记录的是机器人实际执行的动作；用同步执行采集的转移里根本没有区域边界，目标无从对齐（§3.3）。
+
+训练分成两个并发进程，共享回放缓存和网络参数（Algorithm 1）。rollout 进程每 $n$ 帧做一次决策：观测 $s_t$；基础策略以 $s_t$ 和承诺区为条件，生成参考动作块和 RL token；actor 给出修正后的动作块；承诺区被覆盖为实际在途的动作，执行区下发给机器人；$2n$ 帧之后补上这段时间的奖励和下一状态，把转移写入缓存。更新进程每当 rollout 进程追加一条轨迹，就做 $G$ 次 critic 更新，每 $D$ 次 critic 更新再做一次 actor 更新和目标网络的软更新（§3.4）。论文取 $G=D=5$，批大小 256，actor 和 critic 都是 3 层、每层 512 单元的 MLP，其余超参数按常规 off-policy actor-critic 设置，三个任务共用（§4.3）。正文说每条新“轨迹”做 5 次更新（§3.4、§4.3），Algorithm 1 中追加到缓存的却是单条转移，二者是否指同一单位论文没有说清，总的梯度步数也没有报告。
+
+作者按 rollout 进度而不是墙钟时间来驱动更新，这样更新速率始终受 rollout 吞吐限制；基础策略冻结、只训练小网络，也让每步梯度更新相对一次基础策略前向很便宜（§3.4）。
+
+回放缓存的初始化同样遵守时序假设：先只用冻结的基础策略、关掉附加网络，在 4.1 节的部署循环里跑 50 个回合，而不是用遥操作示教初始化（§3.4、§4.4）。这样每条转移都满足目标的时序假设，critic 也能先拟合策略改进起点处的行为。奖励是稀疏的：只在回合结束时由操作员根据观察给出 0/1 成功标签，中间没有任何奖励（§3.4、§4.3）。
+
+### 4.6 人工干预：在原始动作空间里直接变成训练数据
+
+稀疏奖励下的真机探索既慢又贵：失败的尝试耗费时间，接触密集的任务还可能损伤硬件。所以在策略即将失败时让人接管，已经是真机 RL 的标准组成部分（§3.3）。问题是人发出的动作怎样进入训练。SmoothRL 的回答是不需要任何变换：critic 的输入是状态和动作块，TD 目标与这个块由谁产生无关，所以被干预的回合可以作为普通转移存入缓存；承诺区 $\tilde a_{[0,n)}$ 定义为实际下发的动作，干预时它自然记录下人的指令，4.3 节的状态增广依然成立（§3.3）。相比之下，在潜空间里做 RL 的方法要先把人的动作反推回潜变量（§2.4）。
+
+论文支持两种干预方式，由遥操作设备上的开关启停（§3.4）。干预期间训练循环照常运行，基础策略和附加网络继续推理，只有下发的动作被改写。下图对比了两种方式。
+
+![Figure 4: absolute and residual intervention](SmoothRL_论文阅读笔记-assets/figure-4-intervention.png)
+
+**读图：** 黑线 A0 是已执行的轨迹，括号标出推理延迟 $n$ 期间下发的动作。紫色 A1 是 actor 的输出，红色 A1\* 是实际下发的动作。(a) 绝对干预：操作员用 VR 直接给出目标位姿，A1\* 整个替换 A1。(b) 残差干预：操作员用手柄摇杆给出增量，A1\* 是在 A1 上叠加的修正。两种方式的下游处理相同：实际下发的动作记入下一块的承诺区，并作为 BC 目标（Fig. 4）。
+
+两种方式适合不同的任务（§3.4、§4.3）。残差干预保留了动作块原有的时间结构，操作员能修正轨迹而不打乱速度曲线，所以用于动态任务；绝对干预把动作块完全交给操作员，适合需要大幅改动轨迹、要求高精度的任务。BC 目标按块标记：被干预块的执行区目标是实际下发的动作，未被干预时是基础策略的参考动作，承诺区的目标始终是参考动作（§3.4）。训练中操作员按需干预，让成功与失败回合的比例保持平衡（§4.3）。按论文的分工，抛掷用残差干预，另两个精细任务应当用绝对干预，但论文没有逐任务说明，也没有报告干预的次数和比例。
+
+我的判断：绝对干预与有界残差 actor 之间有一处张力。actor 的输出被限制在参考动作附近 0.05 的邻域内，而绝对干预适用的恰恰是人给出的动作与策略提议差别很大的情形；这时 BC 目标落在 actor 可达范围之外，只能把输出推向邻域边界。在这类任务上，人工干预的作用可能更多体现在让回合成功、为 critic 提供成功样本，而不是直接被 actor 模仿。
+
+### 4.7 训练与部署流程汇总
 
 ```text
-observe
-→ policy forward
-→ execute chunk
-→ observe again
+初始化（每个任务）
+  π0.5 用 500–1,500 条遥操作示教微调后冻结
+  只运行冻结的基础策略 50 个回合，按异步循环写入回放缓存
+rollout 进程（30 Hz 控制；每 n = 6 帧决策一次，即 5 Hz 推理）
+  基础策略（TT-RTC，以承诺区为条件）→ 参考动作块 ā 的前 2n = 12 帧 + RL token z
+  actor(z, s, ā) → 有界残差修正（上界 0.05），只改 20 维手臂动作
+  承诺区 [0, n) 覆盖为实际在途动作；执行区 [n, 2n) 下发；丢弃区不生成
+  操作员可随时干预：绝对（VR 替换）或残差（手柄叠加）
+  2n 帧后补上奖励与下一状态，写入缓存；回合结束时操作员给 0/1 奖励
+更新进程（与 rollout 并发）
+  每追加一条轨迹做 G = 5 次 critic 更新：REDQ 集成，备份跨 2n 帧
+  每 D = 5 次 critic 更新做一次 actor 更新（Eq. 5）和目标网络软更新
+部署
+  同一个异步循环和延迟预算；冻结的 π0.5 加一个小型 MLP actor
+  critic 和回放缓存不参与部署
 ```
 
-大模型 forward 较慢时，机器人会在 chunk 边界等待。异步系统改为：
+部署端比原来的基础策略只多一个 3 层 MLP，延迟预算与训练时相同。训练和部署用的是完全相同的执行循环，这正是作者“在部署中强化”的含义。
 
-```text
-execute current chunk
-‖
-infer next chunk from an earlier observation
-→ next chunk becomes ready and takes over
-```
+## 5. 实验：主张是否成立
 
-这样 inference latency 被动作执行隐藏，但产生两个问题：
+主线要成立，需要以下主张为真：
 
-1. 新 chunk 根据 stale observation 生成，不知道推理期间真实执行了什么；
-2. 一个生成出的 chunk 只会执行中间一段，前缀已经错过、后缀会被下一 chunk 覆盖。
+- **C1：** 在部署所用的异步循环里做在线 RL，能在几百个回合内大幅提高真机成功率。这是主线的核心结果。
+- **C2：** 收益来自“按实际执行的动作写目标”这组异步专用设计，即梯度截断、critic 读入承诺区和异步训练。它检验的是洞察本身。
+- **C3：** 这样训练之后，执行仍然平滑。这是论文标题中“Smooth”的依据。
+- **C4：** 原始动作空间里的残差干预，让动态任务的人工纠正变得可行。它支撑 4.6 节的干预设计。
 
-对于 BC 或 offline RL，异步可以只是 deployment scheduler；但 value-gradient online RL 会沿着 $\nabla_a Q$ 更新 action-producing parameters。若 $Q$ 对整条 generated chunk 求梯度，其中便包含从未进入环境、没有产生相应 reward consequence 的动作。
+阅读下面的结果前要知道：每个任务只有一次 RL 运行，每个检查点在每个初始构型上只评测一次（§4.4，Fig. 7）。
 
-#### 2. 相关方法缺少哪一个条件
+### 5.1 C1：异步循环中的在线 RL 大幅提高成功率
 
-论文用三个条件组织设计空间：
+三个真机任务分别考验速度和精度（§4.2）。动态抛掷要求机器人抓起随机放置的物体，抛进随机放置的箱子；箱口约 7×12 cm，物体约 6×7 cm，成功依赖整个摆臂过程持续积累速度和准确的出手时机。套笔帽要求双臂把笔帽对准并套上笔身，相对位姿的间隙容差约 5 mm，超差后加力也纠正不了，笔帽会偏开。开箱要求左手稳住箱子、右手把约 1 mm 宽的刀片插进 2–3 mm 宽的箱缝，划开胶带再打开箱盖，难点在毫米级的插入。
 
-| Setting | Online data | Async execution | $\nabla_aQ$ 直接更新 raw-action policy | 主要边界 |
-|---|---:|---:|---:|---|
-| $\chi_0$、RECAP 等 offline RL | 否 | 可 | 否 | advantage 通过 weighting / conditioning 进入 policy |
-| RLT、EXPO-FT 等 online RL | 是 | 否 | 是 | 默认完整 chunk 同步执行 |
-| GR-RL 等 latent steering | 是 | 是 | 否 | 改 latent candidate，能力受 frozen decoder 支配 |
-| SmoothRL | 是 | 是 | 是 | 需要显式处理 partial chunk execution |
+评测协议如下（§4.4）。开箱用 10 个箱子位置，抛掷用 3 个物体位置 × 6 个箱子位置共 18 个构型，套笔帽用 4 种初始手部状态 × 3 个笔帽位置共 12 个构型；这些构型与在线微调时用的构型相同，手中的握持姿态在复位时手工设置，不计入构型组合（Fig. 6）。每个构型评测一次，成功与否、回合何时终止都由操作员判断。对照点有四个：不接附加网络的冻结基础策略，以及同一次 RL 运行中累计 150、200、250 个 rollout 回合后的检查点；四个点都在同一台机器人、同一个异步循环和延迟预算下评测。基础策略的示教数为开箱和套笔帽各 1,500 条、抛掷 500 条。
 
-**分析推断：** SmoothRL 的真正新意不是 TD3 residual actor，也不是 jerk penalty，而是把 asynchronous scheduler 变成 objective 的一部分，明确规定哪些 action coordinates 有合法环境反馈。
+结果转写自 Table 1，括号中是我按成功率和评测回合数反推的成功次数。
 
-### Method
+| 任务（每点评测回合数） | 基础策略 | 150 回合 | 200 回合 | 250 回合 |
+|---|---:|---:|---:|---:|
+| 动态抛掷（18） | 39%（7） | 72%（13） | 83%（15） | 94%（17） |
+| 套笔帽（12） | 8%（1） | 67%（8） | 75%（9） | 83%（10） |
+| 开箱（10） | 30%（3） | 20%（2） | 40%（4） | 90%（9） |
 
-#### 1. 固定 latency budget，把执行边界变成 frame index
+评测次数很少，所以我用二项比例的 Wilson 95% 区间和双侧 Fisher 精确检验估计了不确定性，输入就是上表的成功次数。基础策略与 250 回合检查点相比，抛掷从 [0.20, 0.61] 升到 [0.74, 0.99]，p≈0.001；套笔帽从 [0.01, 0.35] 升到 [0.55, 0.95]，p≈0.0006；开箱从 [0.11, 0.60] 升到 [0.60, 0.98]，p≈0.02。这里把两次评测当作独立样本；实际上它们是同一批构型上的配对比较，论文没有给出逐构型结果。
 
-设 base policy 产生 horizon 为 $H$ 的 action chunk，推理预算为 $n$ 个 control frames。SmoothRL 强制每个 handover 按预算发生：推理提前完成就等待，不能利用剩余时间获取更新观测。
+**说明了什么。** 在同一个异步循环下，附加网络经过约 250 个回合的在线训练，三个任务的成功率提高到 83%–94%，而且都超出了评测噪声。作者对失败模式的分析说明了改进的性质（§4.5）：基础策略的失败是系统性的。套笔帽时，它对不同笔帽位置给出几乎相同的轨迹；开箱时，刀片一贯偏左，扎进纸板而不是箱缝；抛掷时，出手速度不随目标距离调整，近处抛过头、远处抛不到，左右两侧还各有固定偏差。在线 RL 逐步纠正了这些固定偏移。Fig. 8 并排展示了两者的典型失败：基础策略朝固定方向偏出一个肉眼可见的距离，RL 之后剩下的是围绕正确位姿的小幅散布，开箱时刀片相对箱缝的左右偏差只有 1–2 mm（§4.5）。这是挑选出来的定性案例，只说明失败形态的变化，不构成定量证据。
 
-于是每条 generated chunk 的角色固定为：
+**反直觉之处：** 抛掷最终 94% 的成功率，高于人类遥操作本身。作者报告，采集示教时遥操作在所有箱子位置上只有约 50% 的尝试成功，因为操作员同样难以保持连续的摆臂（§4.4）。两个数字的协议不同：一个是示教采集时的尝试，一个是 18 个构型各评测一次。但它至少说明，在这个任务上，在线 RL 加残差干预能让策略超过示教者自己的成功率，示教数据的质量不是上限。
 
-$$
-\underbrace{a_{[0,n)}}_{\text{committed}}
-+
-\underbrace{a_{[n,2n)}}_{\text{execution}}
-+
-\underbrace{a_{[2n,H)}}_{\text{discarded}}.
-$$
+**学习曲线的形状要谨慎解读。** 作者把开箱在 150 回合时的下降（30%→20%）解释为附加网络探索有效修正的代价（§4.5）。按每点 10 次评测，这只是 3 次成功变成 2 次，Fisher 检验 p=1，与噪声无法区分；200 到 250 回合的 4/10 到 9/10，p≈0.06，也只是边缘显著。同样，抛掷和套笔帽“单调上升”的描述在检查点之间缺少统计支撑：只有套笔帽前 150 回合从 1/12 到 8/12 的提升是显著的（p≈0.009），150 到 250 回合的变化在两个任务上都不显著。所以能确定的只是最终检查点明显好于基础策略，曲线的具体形状不能作为学习动态的证据。
 
-- **Committed region：** 该时段已经由上一 chunk 的 issued action 控制；当前 policy 对这段的预测不会进入环境。
-- **Execution region：** 当前 chunk 成为 latest available output 后，真实发给机器人。
-- **Discarded region：** 下一 chunk 到达后被覆盖，不进入环境，也不进入 RL objective。
+**没说明什么。** 第一，评测构型就是训练构型，这些数字衡量的是在这些构型上学会了多少，而不是对新位置的泛化。第二，唯一的对照是基础策略，没有其他在线 RL 方法，也没有只用干预数据做 BC 的残差网络，所以提升来自哪个机制，要到 5.2 节讨论。第三，论文没有报告干预次数、墙钟训练时间和总梯度步数，无法估计人工成本和真实的样本效率。
 
-具体系统以 30 Hz 控制、5 Hz chunk inference 运行，所以：
+### 5.2 C2：收益是否来自异步专用设计
 
-$$
-n=6\ \text{frames}=200\ \text{ms}.
-$$
+这是全文最重要、也是证据最弱的一环。第 3 章的洞察说，异步下必须把目标写在实际执行的动作上。要检验它，需要在相同的数据、干预和训练预算下，比较 SmoothRL 与去掉某个异步专用设计的版本。论文没有做任何这样的对照：没有对完整动作块求值梯度的朴素版本，没有不读承诺区的 critic，没有先同步训练、再异步部署的版本，也没有去掉平滑项的版本（§4）。5.1 节唯一的对照，是不接附加网络的基础策略。
 
-$\pi_{0.5}$ 每次产生 $H=32$ frames 的 reference chunk，但 SmoothRL 的 actor/critic objective 只使用前 $2n=12$ frames；其中前 6 frames 是 committed action，只有后 6 frames 属于本轮新输出并被真实执行，reference chunk 剩余 20 frames 会被 discard。
+因此，5.1 节的提升至少有三种解释，现有实验无法区分。第一是在线 RL 的值梯度本身。第二是人工干预带来的 BC 监督：操作员在策略出错的状态上给出正确动作，策略直接回归这些动作；我的理解是，这相当于一种在线的人工纠正式模仿学习。第三是附加了一个能看到 VLA 内部表示的残差网络这件事本身。第 2 章的三处错位在理论上成立，但错位会造成多大损失，论文没有量化。
 
-#### 2. Actor objective：只让 value gradient 穿过 execution region
+论文对这一环的支持是论证性的：在固定预算下，Eq. 4、Eq. 5 和 Algorithm 1 中的奖励区间、critic 条件和梯度路径确实相互对应（§3.3）。这让方法在形式上自洽，但不能说明不这样做时性能会差多少。
 
-用 $\tilde a_{[0,n)}$ 表示机器人真实执行的 committed 动作，它来自上一 inference cycle；当前 actor 只负责 $a_{[n,2n)}$。论文的受约束目标为：
+### 5.3 C3：执行是否平滑
 
-$$
-\max_\theta\
-\mathbb{E}
-\left[
-Q\left(
-s,
-\tilde a_{[0,n)},
-\pi_\theta(s)_{[n,2n)}
-\right)
-\right],
-$$
+标题中的“Smooth”有两层含义：异步执行本身避免了块间停顿，平滑项则防止值梯度破坏连续性。论文对后者的定量证据只有 Fig. 1 的下半部分。
 
-$$
-\text{s.t.}\quad
-\left(
-\tilde a_{[0,n)},
-\pi_\theta(s)_{[n,2n)}
-\right)\in\mathcal E,
-$$
+![Figure 1: smoother motion after online RL](SmoothRL_论文阅读笔记-assets/figure-1-smooth-motion.png)
 
-其中 $\mathcal E$ 是满足机器人可执行性和跨边界连续性的 chunk 集合。
+**读图：** 上半部分是五个抛掷场景，目标分别是篮筐、杯子、人手、茶杯和花瓶，只是定性展示，论文没有对它们做定量评测。下半部分是一次真机自主抛掷中，右手末端 XYZ 运动按动作块计算的速度、加速度和急动度的均方根，紫线是基础策略，红线是在线 RL 之后的策略。作者据此报告加速度降低 52%、急动度降低 47%。纵轴没有刻度，无法读出绝对数值，两条曲线也各自只来自一次 rollout。从图中看，速度峰值并没有降低，RL 策略的峰值甚至略高，所以加速度和急动度的下降不是靠放慢动作得到的（推断）。
 
-关键不是把 committed segment 从 $Q$ 输入中删掉，而是：
+**说明了什么。** 至少在这一次抛掷中，在线 RL 之后的动作没有变得更抖，反而更平滑。
 
-$$
-\nabla_\theta Q
-=
-\frac{\partial Q}{\partial a_{[n,2n)}}
-\frac{\partial \pi_\theta(s)_{[n,2n)}}{\partial\theta},
-$$
+**没说明什么。** 这只是一个回合，没有多次统计，也没有去掉平滑项的对照，所以无法区分平滑来自 Eq. 5 的平滑项、来自 BC 锚点，还是来自 RL 改变了抛掷方式。另一层含义也缺少实验：动态任务离不开异步执行，这一点只是论证（§4.2），论文没有报告同步执行下的抛掷成功率。
 
-对 $\tilde a_{[0,n)}$ stop-gradient。这样，接收 value gradient 的动作同时满足：
+### 5.4 C4：残差干预让动态任务的人工纠正可行
 
-1. **Agreement：** $Q$ 评价的是机器人实际执行的动作；
-2. **Differentiability：** 该动作仍能沿 actor computation graph 回到 $\theta$。
+4.6 节的干预设计假设：在动态任务中，人只修正策略、而不是替代策略，才能给出有用的纠正。作者在抛掷任务上比较了两种干预方式下人工操作的成功率（§4.3）。差别在最远的箱子位置上最明显，这些位置需要更高的出手速度：VR 直接遥操作约 30%，在基础策略的动作块上叠加残差修正约 80%。作者的解释是，直接遥操作要求操作员同时控制出手速度的方向和大小，还要在人机切换时保持运动连续；残差干预保留了基础策略的速度曲线，操作员只需补偿偏差（§4.3）。
 
-#### 3. 为什么 critic 仍必须读取 committed action
+**反直觉之处：** 给人更多控制权，结果反而更差。动态任务中，人的瓶颈不在判断，而在产生连续、高速的动作；残差接口把这部分交给策略，人只负责纠偏。这与 5.1 节中遥操作示教只有约 50% 成功率是一致的。
 
-论文给出两个理由。
+**没说明什么。** 两个数字都是约数，没有给出试验次数；比较的是人工干预本身的成功率，而不是用两种干预分别训练出的策略。
 
-第一，TD transition 覆盖 $[0,2n)$。reward 由 committed + execution 两段共同产生，因此 critic 必须以实际产生这段 reward 的完整 action sequence 为条件：
+### 5.5 证据索引
 
-$$
-Q(s_t,a_{t:t+2n})
-\leftarrow
-r_t+\gamma^{2n}
-Q(s_{t+2n},\pi(s_{t+2n})).
-$$
-
-第二，异步系统属于 concurrent decision process。当前 actor 在 $s_t$ 生成 chunk 时，上一 chunk 仍在未来 $n$ frames 内控制机器人。若只给 critic $(s_t,a_{[n,2n)})$，它会对 replay buffer 中不同旧 policy 留下的 in-flight action 做隐式边缘化，破坏 Markov state。
-
-一般 concurrent control 需要把以下两项加入 state：
-
-1. 当前 in-flight action；
-2. 距离该 action 完成的剩余时间。
-
-SmoothRL 中前者就是 $\tilde a_{[0,n)}$，后者被固定预算锁定为常数 $n$。
-
-**分析推断：** 这部分比“只裁掉没执行动作的梯度”更重要。它说明 async RL 不只是 mask loss，还要把 pipeline 中已经承诺、尚未完成的控制输入视作状态变量。
-
-#### 4. 具体 actor-critic
-
-当前实现沿用 RLT 的 frozen-base skeleton：
-
-```text
-image + language + proprioception
-→ frozen π0.5
-→ reference action chunk ā + compressed RL token z
-→ residual actor(z, s, ā)
-→ bounded correction + ā
-→ issued action execution segment
-```
-
-- actor 与 critic 均为 3-layer MLP，每层 512 hidden units，并在 hidden layers 使用 LayerNorm；
-- actor 只修改 31 维机器人 action 中的 20 个双臂维度，不修改 torso 与 head；
-- residual correction bound 为 0.05；
-- critic 使用 TD3-style target action noise，并以 REDQ-style critic ensemble 的随机子集最小值构造 pessimistic target；
-- batch size 256，update-to-data ratio $G=5$，actor delay $D=5$；
-- base policy、RL hyperparameters 和 correction bound 在三个任务间固定。
-
-actor loss 为：
-
-$$
-\begin{aligned}
-\mathcal L_{\text{actor}}
-=\;&-
-Q\left(z,s,
-\operatorname{sg}[\tilde a_{[0,n)}],
-a_{[n,2n)}\right)\\
-&+w_{\text{bc}}
-\left\|a-a^{\text{target}}\right\|^2_{[0,2n)}\\
-&+w_{\text{smooth}}
-\sum_{k=1}^{3}w_k
-\left\|\Delta^ka\right\|^2_{[0,2n)}.
-\end{aligned}
-$$
-
-三项分别负责：
-
-1. 提高实际 execution segment 的 predicted $Q$；
-2. 把 local residual policy 锚定在 base/reference action 或人类 correction；
-3. 限制速度、加速度和 jerk，近似实现 $\mathcal E$ 的连续性约束。
-
-**论文事实：** smoothness 并不是 gradient truncation 自动产生的；value objective 可能破坏 base policy 从 demonstration 继承的连续性，所以作者额外加了显式导数正则。
-
-#### 5. Human intervention 如何进入同一目标
-
-训练过程中 base policy 和 residual actor 始终继续 inference，operator 只改变 issued action：
-
-- **Absolute intervention：** VR action 完全替换 actor output，适合需要大幅改轨迹的精确任务；
-- **Residual intervention：** 手柄 delta 加到 actor output，适合要保留 velocity profile 的动态任务。
-
-intervened chunk 的实际 execution action 被：
-
-1. 当作普通 off-policy transition 训练 critic；
-2. 当作该 segment 的 BC target 训练 actor；
-3. 传递成下一决策的 committed action，使 state augmentation 记录真实 in-flight human action。
-
-非 intervention chunk 的 BC target 是 base-policy reference action；committed region 的 BC target 始终是 reference action。
-
-#### 6. Replay 与在线更新
-
-1. 先用 frozen base policy 在同一异步 scheduler 下收集 50 个 episodes 初始化 replay buffer；
-2. rollout process 每隔 $n$ frames 请求一条新 chunk，并记录实际 committed/execution actions；
-3. operator 只在 episode 结束时给 terminal binary success reward，没有 intermediate reward；
-4. optimization process 与 rollout 并行，每新增一条 trajectory 做 $G=5$ 个 critic iterations；
-5. 每 $D=5$ 个 critic steps 更新一次 actor 与 target networks。
-
-这种初始化很重要：如果 buffer 来自同步执行或纯 teleoperation，它没有与 objective 一致的 committed/execution 时间语义。
-
-### Experiments
-
-#### Platform and tasks
-
-- **Robot：** Astribot S1 mobile bimanual robot，25 DoF。
-- **Observation：** head、left wrist、right wrist 三路 224×224 RGB，加 proprioceptive joint state。
-- **Action：** 30 Hz、31 维；RL branch 只修正 20 个 arm-action dimensions。
-- **Dynamic tossing：** 物体约 6×7 cm，bin opening 约 7×12 cm；需要连续 swing、正确 release speed/timing。
-- **Pen capping：** 双臂相对位姿容差约 5 mm。
-- **Box opening：** 约 1 mm blade 对准 2–3 mm seam，关键是毫米级插入精度。
-
-base $\pi_{0.5}$ 的 supervised task data 为：dynamic tossing 500 demonstrations，pen capping 与 box opening 各 1,500 demonstrations。
-
-#### Evaluation protocol
-
-| Task | Eval configurations / checkpoint | Base | 150 episodes | 200 episodes | 250 episodes |
-|---|---:|---:|---:|---:|---:|
-| Dynamic tossing | 18 | 39% | 72% | 83% | 94% |
-| Pen capping | 12 | 8% | 67% | 75% | 83% |
-| Box opening | 10 | 30% | 20% | 40% | 90% |
-
-**论文事实：** 每个 configuration 每个 checkpoint 只评一次；三个 nonzero checkpoints 来自每任务同一次 RL run；评测初始状态配置与 online fine-tuning 使用的配置相同。
-
-**分析推断：** 这些结果支持“small residual online adaptation 能修正 base policy 的系统性偏差”，尤其是 pen pose、blade left bias 和 throwing distance-to-velocity mapping；但不能证明方法泛化到未训练配置，也不能估计 run-to-run variance。
-
-### Evidence Audit
-
-| Claim | Direct evidence | Controls / ablations | Assessment |
+| 主张 | 直接证据 | 对照 / 消融 | 判断 |
 |---|---|---|---|
-| 异步执行需要 execution-only value gradient | chunk-role 推导、agreement/differentiability 论证、Eq. 4 | 没有 full-chunk gradient 或错误 mask 对照 | **形式上支持，经验上未验证** |
-| committed action 应进入 critic state | concurrent-control state augmentation 与 $2n$-skip TD backup | 没有移除 committed input 的 ablation | **理论动机充分，经验未隔离** |
-| SmoothRL 提升任务成功率 | 三项真机任务从 39/8/30% 提升到 94/83/90% | 仅 frozen base policy；无同数据 online RL baseline | **整套系统有效，归因不完整** |
-| online RL 保持或改善平滑性 | 单次投掷 rollout 中 acceleration/jerk 降 52/47% | 无多次统计，无 $w_{\text{smooth}}$ 消融 | **初步证据** |
-| residual intervention 更适合动态任务 | 最远 bin 上 residual 约 80%，absolute 约 30% | 未给 trial 数、置信区间和操作者差异 | **有启发，但证据有限** |
-| 方法可推广到 end-to-end generative policy | objective 与 raw action parameterization 解耦的论证 | 实验只训练 residual MLP | **待验证** |
+| C1 | 5.1 节；Table 1、Fig. 7、Fig. 8 | 冻结基础策略 | 支持；单次运行，评测构型即训练构型 |
+| C2 | 5.2 节；§3.3 的形式论证 | 无 | 未验证 |
+| C3 | 5.3 节；Fig. 1 | 无 | 初步；单次 rollout，无平滑项消融 |
+| C4 | 5.4 节；§4.3 | 两种干预方式下的人工成功率 | 部分支持；约数，无试验次数 |
 
-#### Fairness of baselines
+跨主张看，人工干预是最大的混杂因素。它既提供 BC 目标，又被用来平衡成功与失败回合，还会进入回放缓存中的在途动作，而它的数量和比例都没有报告。此外，评测构型与训练构型相同，成功与终止都由操作员判断，所有结果都来自每个任务的单次运行。
 
-- 所有 checkpoint 使用同一机器人、同一异步 loop、同一 latency budget，这是 base-vs-finetuned 比较的优点。
-- 但没有使用相同 online episodes、人类 intervention 和训练预算比较 RLT、GR-RL、RECAP、naive async TD3 或 synchronous residual RL。
-- frozen base policy 不包含 attached actor；因此比较同时改变了模型容量、在线数据、BC correction 和 RL objective。
+## 6. 局限与失败场景
 
-#### Gain attribution
+上面的证据边界，大多可以追溯到方法中的几个构造性选择。下面逐条写出它们可能在什么场景下导致失败。
 
-现有实验无法分解以下因素：
+**固定延迟预算 → 推理超时会让循环失步。** 4.1 节假设每次推理都能在 $n$ 帧内完成。作者在局限中承认，推理延迟一旦波动到超过预算，就无法保证按时交接，时序错位会让异步执行循环失稳（§5）。由于转移是按 $[0,n)$ 和 $[n,2n)$ 记录的，超时还会让训练数据与实际执行对不上；即使从不超时，按最坏情况设定的预算也意味着观测总要承受整整 $n$ 帧的滞后，本文中是 200 ms，这对需要快速反应的任务是一笔隐性代价（推断）。
 
-$$
-\text{gain}
-=
-\text{online interaction}
-+
-\text{human correction BC}
-+
-\text{value gradient}
-+
-\text{gradient truncation}
-+
-\text{smoothness regularization}
-+
-\text{residual adapter capacity}.
-$$
+**有界残差与冻结表示 → 只能修正基础策略附近的小偏差。** 4.4 节的 0.05 修正上界和 BC 锚点把 actor 限制在参考动作的邻域内，actor 看到的也只是从 VLA 内部表示压缩出的 RL token。作者在局限中指出两点：RL 分支的感知能力受限于 VLA 嵌入的信息量；基础策略在目标域上有较大的系统偏差时，局部残差修正不足以纠正（§5）。这与 5.1 节“纠正了系统偏差”的结果并不矛盾：被纠正的都是毫米到厘米级的小偏移，落在修正邻域之内。在基础策略成功率接近零、或需要新动作模式的任务上，这个实例的改进空间很小（推断）。值得一提的是，作者在 §2.4 批评 GR-RL 的改进上限被冻结解码器锁住，而 SmoothRL 的实例同样把改进锁在基础策略附近，只是锁的方式从潜空间换成了有界残差。
 
-最缺失的 factorial ablation 是在相同 buffer 上比较：
+**评测构型即训练构型 → 对新位置的泛化未知。** 评测用的 10、18、12 个初始构型，就是在线微调时用的构型（§4.4）。按均匀分配粗算，每个构型在 250 个训练回合中出现约 14–25 次。附加网络完全可能学到针对这几个固定位置的修正，而不是随目标位姿变化的通用修正。论文没有在新位置、新物体或新任务上评测。
 
-1. BC-only residual adapter；
-2. RL + full-chunk gradient；
-3. RL + execution-only gradient；
-4. 第 3 项去掉 committed critic input；
-5. 第 3 项去掉 smoothness loss。
+**人在回路 → 成本随训练量增长。** 奖励、终止、干预和成功失败比例都依赖操作员（§4.3）。这让方法能在 250 个回合内见效，但人力成本与训练回合数成正比，而这部分成本论文没有报告（见 5.1 节）。操作员判断的一致性也直接进入奖励信号。要在多台机器人上或长时间部署中持续学习，就需要自动的成功检测，论文没有涉及。
 
-#### Robustness and missing evidence
+**跨 2n 帧的自举 → 干预频繁时目标有偏。** 我的判断：4.3 节分析过，目标值中的在途动作来自行为策略或操作员。干预比例越高、缓存越旧，目标就越偏离当前策略的价值。本文的残差小、训练短，这个偏差可能被掩盖；修正幅度放大或训练时间拉长之后，值得专门检查。
 
-- 没有 inference latency jitter、预算超时、不同 $n/H$ 比例或 scheduler drift 实验；
-- 没有未见物体/目标 pose、未见任务或跨 embodiment 评测；
-- 没有报告 intervention rate、人工时长、真实 wall-clock training time、硬件磨损/失败安全；
-- 没有 Q calibration、overestimation、critic ensemble size 或 correction-bound sweep；
-- 没有 policy update 导致 catastrophic regression 时的 rollback / safety gate。
+**排除轨迹混合 → 依赖时间集成的系统不能直接套用。** 为了满足一致性和可微性，本文的实例让机器人直接执行策略输出，用约束优化保证平滑，而不使用轨迹混合（§3.3）。依赖时间集成的系统要使用这个框架，需要 §3.3 描述的扩展：critic 评估混合后的实际动作，对每个贡献了执行窗口的动作块分别在它贡献的那一段上求梯度，目标跨度因此超过 $2n$，每个贡献块还要多一次 actor 前向。作者还指出，混合权重通常在块的交界处衰减，而那里恰恰最需要连续性，所以执行平滑性与学习信号强度之间可能存在不利的权衡（§5）。这些都只是讨论，没有实验。
 
-### 关键与非常规结果
+## 7. 我的判断
 
-#### 1. 32-frame reference 中只有 6 frames 属于本轮 policy 的真实控制
+综合来看，这是一篇问题抓得准、形式化干净，但核心机制没有被实验单独检验的工作。
 
-在 $H=32,n=6$ 的设置里，base policy 的 reference chunk 有 32 frames，但 RL objective 只保留前 12 frames：当前 actor 的 execution region 只有 6 frames，另 6-frame committed prefix 实际由上一 chunk 产生，而 20-frame reference suffix 会被下一 chunk 覆盖。
+**问题价值：高。** 异步推理已经是大型 VLA 部署的标准做法，在线 RL 微调正在成为提高真机可靠性的主要手段。两者结合时，“生成的动作”与“执行的动作”不一致，会直接改变值梯度的含义。这个问题在同步方法里被掩盖了，论文把它明确写进了目标函数。
 
-这说明把“policy 输出的 action tensor”直接当作“环境执行的 action”并不只是轻微近似；在本设置中，两者对大多数 frame 都不相等。任何依赖 action likelihood、$Q(s,a)$ 或 behavior-policy ratio 的训练都应先定义 executed-action provenance。
+**新颖性：主要在问题形式化。** 各个组件都有前作：残差 actor、RL token 和 BC 锚点来自 RLT；目标构造来自 TD3 和 REDQ；状态增广来自 Thinking While Moving 的并发控制；critic 的条件跨度与策略的优化跨度可以不同，论文也引自 Decoupled Q-Chunking（§3.2）。新的地方在于用固定延迟预算把执行边界变成帧号，并给三个区域分别赋予训练角色：承诺区作为 critic 的状态增广，执行区接收梯度，丢弃区不进入目标。这个形式化本身简洁，值得复用。
 
-#### 2. Critic 的 action span 与 actor 的 optimization span 可以不同
+**技术正确性：在固定预算下基本自洽。** 奖励、critic 条件和梯度路径的对应关系是清楚的（4.2、4.3 节）。需要补充两处：一是跨 $2n$ 帧的自举中，在途动作来自行为策略，“无偏”只对奖励这一项成立（4.3 节）；二是正文称 actor 以承诺区为条件，Algorithm 1 中这一条件只通过基础策略的参考动作间接实现（4.4 节）。延迟可变、轨迹混合和端到端生成策略这些情形都停留在讨论。
 
-critic 需要完整 $[0,2n)$ 才能解释 interval reward，actor 却只能对 $[n,2n)$ 获取合法 gradient。这打破了常见的直觉：$Q$ 看见哪些 action，actor 就应该优化哪些 action。
+**实验充分性：系统有效，机制未检验。** 三个任务的提升都超出了评测噪声（5.1 节），但唯一的对照是基础策略，异步专用设计没有任何消融，平滑性只有一次 rollout（5.2、5.3 节）。作为最大混杂因素的人工干预，连数量都没有报告（5.5 节）。
 
-更一般地：
+**工程性价比：高，主要成本是人。** 基础模型不需要反传，部署端只多一个小 MLP，250 个回合内就能见效。真正的成本在操作员：奖励、终止和干预都要人来做。固定延迟预算还要求平台能稳定满足推理上界。
 
-$$
-\text{credit-conditioning span}
-\neq
-\text{policy-gradient span}.
-$$
+**可迁移性。** 可以迁移的是这样一条原则：critic 的条件应是产生奖励的全部已执行动作，actor 的梯度只应流经既由当前策略生成、又真正进入环境的动作。它适用于任何“部分输出已经承诺”的流水线，例如带执行延迟的控制、模型预测控制的滚动执行，以及作者设想的用 QAM 对整个流匹配策略做值梯度的情形（§5）。QAM 用伴随匹配把 $\nabla_aQ$ 传进生成过程，那时承诺前缀需要作为带前缀约束的生成问题来处理。难以直接迁移的是本文的实例本身，它依赖固定延迟、有界残差和大量人工监督（见第 6 章）。
 
-在 delayed actuation、networked control、model-predictive pipelines 和 partially committed generation 中，这个区分都可能成立。
+**最可能失败的场景**是基础策略离成功很远的任务：有界残差够不到成功轨迹。其次是推理延迟不稳定的平台（见第 6 章）。
 
-#### 3. SmoothRL 的“smooth”主要来自显式约束，不来自 RL 本身
+**最关键的缺失实验**是：在一个任务上，固定相同的回合数、干预协议和超参数，比较五个版本。它们是 SmoothRL、对完整动作块求值梯度的朴素异步版本、critic 不读承诺区的版本、同步训练后异步部署的 RLT，以及只用同样的干预数据做 BC、不做 RL 的残差网络。抛掷最合适，因为它对异步最敏感。每个版本跑多个 seed，并在训练未见过的构型上评测。这个实验能同时回答三个问题：异步专用设计到底值多少，收益中有多少来自人工干预，修正能否推广到新位置。
 
-gradient truncation 只解决 credit assignment；跨 chunk continuity 仍由 TT-RTC-style conditioning、base demonstration prior、BC anchor 和 velocity/acceleration/jerk penalty 共同保证。
+**最值得做的下一步**是放开固定预算：记录每次推理实际的 $d_k$ 和 $c_k$，按可变边界截断梯度，并把剩余时间也作为状态输入，看能否在保留观测新鲜度的同时维持训练的一致性。
 
-因此不能把成功率与平滑性都归因于一个机制。论文标题覆盖的是整个系统目标，而不是一个单独的 smoothness algorithm。
+## 8. 与已有工作的联系
 
-#### 4. 动态任务中，人类 correction 比人类 replacement 更有效
+SmoothRL 处在“VLA 的实时异步部署”和“VLA 的在线 RL 微调”两条线的交汇处。
 
-absolute teleoperation 给人完整自由度，却要求操作者同时重建方向、速度、release timing 和 chunk-boundary continuity。residual mode 限制更强，反而把 base policy 的动态 primitive 保留下来。
+**与 RLT 和值梯度方法。** RLT 是本文直接沿用的骨架，SmoothRL 只改了目标的时间结构，具体差别见第 3 章。在更一般的层面上，[[RL/SAC_PPO_compare|SAC vs PPO]] 笔记中“critic 告诉 actor 动作往哪个方向改”的梯度路径 $\nabla_aQ\,\nabla_\theta a_\theta$，正是 SmoothRL 要保护的东西；它的贡献可以理解为给这条路径加上“只在被执行的动作上求导”的限制。实现上它用确定性策略和 TD3 式目标，而不是 SAC 的随机策略和熵项。
 
-这提示 human-in-the-loop RL 的接口不应只比较“是否有人”，还要比较人类控制变量的参数化：raw action、residual action、latent steering 和 high-level preference 会产生完全不同的数据质量与操作负担。
+**与 π0.5。** 实验中的基础策略是逐任务微调后冻结的 [[Robot/VLA/PI/Pi_0.5综述|π0.5]]。SmoothRL 不改 π0.5 本身，只读它的内部表示和参考动作块，在部署时补上它缺少的在线奖励反馈和局部纠偏。
 
-#### 5. 大幅最终提升可以掩盖不稳定的中间训练过程
+**与 RTC 和 ACT 的时间集成。** [[Robot/VLA/PI/Pi0_7_technical_report|π0.7 技术报告]]笔记中的 RTC 一节讲的是动作块拼接：已承诺的前缀作为条件，只生成后续动作。SmoothRL 的基础策略就运行在 TT-RTC 下，正是“新块的承诺区与已下发动作完全一致”这一性质，让 critic 能免费得到在途动作（4.3 节）。[[Robot/VLA/ALOHA与ACT完整笔记|ALOHA 与 ACT]] 笔记中的时间集成则属于轨迹混合，执行的动作要等多个块都生成后才确定。对模仿学习两者可以互换，但在 SmoothRL 的框架里，只有拼接能直接满足一致性和可微性，混合需要额外建模（见第 6 章）。
 
-Box opening 在 150 episodes 时低于 base policy。若真实部署不能接受在线性能回退，就需要 checkpoint gating、safe policy improvement、shadow evaluation 或 conservative correction bound；论文没有讨论训练期间是否持续执行性能较差的当前 actor。
+**与 π\*0.6 / RECAP。** [[Robot/VLA/PI/Pi_star0.6论文问题解答|π*0.6 / RECAP]] 同样用真实 rollout、失败和人工纠正来改进 VLA，但它分轮离线训练，用价值模型估计优势，再把优势作为条件输入策略，不对动作求值梯度，所以可以异步部署而不受部分执行的影响（§2.2）。两者的分界正在于学习信号是否沿动作的梯度进入策略。
 
-### Assumptions and Possible Shortcuts
-
-#### Explicit assumptions
-
-- inference latency 有可信上界，固定预算 $n$ 不会被频繁超过；
-- robot 可在 chunk handover 时直接执行 policy output，不经过额外 blending；
-- $[0,2n)$ 内的实际 issued actions、reward 与 bootstrap state 可被准确记录；
-- velocity、acceleration、jerk penalty 足以近似机器人的 executable-set constraint。
-
-#### Hidden assumptions
-
-- 当前 observation、VLA token、in-flight chunk 和固定 remaining time 构成足够的 Markov state；
-- frozen VLA embedding 保留了 RL correction 所需的目标 pose 与接触信息；
-- base policy 已进入正确 behavior basin，0.05 residual neighborhood 内存在成功轨迹；
-- operator 的终止、success label 和 intervention policy 在训练期间一致；
-- off-policy replay 中旧 policy 与 human action 的混合不会让 critic 学到不可控的 distribution shift。
-
-#### Possible shortcuts or confounds
-
-- adapter 可能只记住训练使用的有限 target positions，而不是学习通用 pose-conditioned correction；
-- balanced success/failure collection 与 human intervention 可能比 value-gradient 机制贡献更大；
-- smoothness regularizer 可能主要收缩动作幅度，在特定 throwing rollout 上降低导数，却不保证所有任务保持必要的高速动作；
-- sparse terminal reward 加 operator-guided intervention 可能让 critic 主要识别人类接管模式或接近成功的状态，而非稳定估计长程 $Q$；
-- base policy 已用 500–1,500 demonstrations task-finetune，SmoothRL 展示的是“最后毫米”局部 adaptation，不是从弱 policy 学习新 skill。
-
-### Independent Assessment
-
-- **Problem value：高。** 大型 VLA 的 asynchronous execution 已是实际部署问题；generated action 与 executed action 的错位会直接破坏在线 value-gradient 的语义。
-- **Novelty：中高，主要是问题 formalization 与训练/部署对齐。** Chunk partition、concurrent-state augmentation 和 frame-indexed gradient truncation 的组合清晰；TD3 residual RL、BC regularization、REDQ ensemble 与 derivative smoothness penalty 本身并不新。
-- **Technical soundness：中高。** 固定-budget setting 下，critic conditioning、TD interval 和 gradient path 能互相对应；variable latency、external blending 和 end-to-end flow/diffusion fine-tuning 仍停留在讨论层面。
-- **Experimental strength：中低。** 三项真实机器人任务和毫米级失败分析有价值，但没有核心 ablation、同类 baseline、seed、held-out configuration 或充分评测次数。
-- **Practicality：中高，适用于 local correction。** 冻结大 VLA、训练小 MLP、复用 raw-action intervention 很适合真实机器人数据预算；固定 latency、人工监督和 base-policy expressiveness 是主要部署约束。
-- **Likely failure modes：** latency overrun、观测/动作时间戳漂移、base feature 缺失、需要大幅新动作、Q overestimation、intervention distribution shift、在线性能暂时回退、接触安全和 residual bound 过小/过大。
-
-### Connections
-
-- [[Robot/VLA/PI/Pi_0.5综述|pi0.5]]：SmoothRL 实验把 task-finetuned $\pi_{0.5}$ 冻结为 reference policy；它补的是 π0.5 缺少 deployment-time reward feedback 和局部纠偏的部分，不改变 base VLA 本体。
-- [[RL/SAC_PPO_compare|SAC vs PPO]]：SmoothRL 属于 replay-buffer、continuous-action、$Q$ 直接指导 actor 的 off-policy value-gradient 路线；具体实现更接近 TD3/REDQ，而不是 PPO-style likelihood ratio。
-- [[Robot/VLA/PI/Pi_star0.6论文问题解答|pi*0.6 / RECAP]]：两者都利用真实 rollout、失败和 human correction 改进 VLA；RECAP 把 advantage 变成条件标签并进行 offline rounds，SmoothRL 则在异步执行环内让 $\nabla_aQ$ 直接更新 residual actor。
-- [[Robot/WAM/DayDreamer论文综述与阅读重点|DayDreamer]]：两者都在真实机器人上并行执行 rollout 与 learning；DayDreamer 通过 latent world model imagination 提高数据利用率，SmoothRL 是 model-free chunk critic，重点处理 inference pipeline 与 gradient span 的一致性。
-- [[Robot/VLA/ALOHA与ACT完整笔记|ALOHA 与 ACT]]：ACT 展示 action chunking、receding-horizon execution 和 temporal ensemble；SmoothRL 说明一旦加入 online value gradient，chunk stitching/blending 不再只是平滑后处理，因为 critic 必须评价最终实际执行的 action。
-
-### Open Questions
-
-1. 在相同 replay data 和 intervention budget 下，execution-only gradient 是否显著优于 naive full-chunk gradient？
-2. 若移除 committed action 的 critic input，Q error、policy success 和训练稳定性会下降多少？
-3. latency 服从真实 jitter distribution、偶尔超过 $n$ 时，能否记录实际 $d_k,c_k$ 并做 variable-length masking，而不是强制等待？
-4. 怎样把 temporal ensemble / action blending 直接纳入 differentiable executed-action objective，同时避免一次 transition 反传多个旧 actor forward？
-5. human intervention 的 episode 比例、frame 比例与 BC/RL loss 占比各是多少？BC-only adapter 能解释多少提升？
-6. residual bound 从 0.05 放大时，何时从“修正最后毫米”转变为 critic exploitation 或不平滑动作？
-7. 对 flow/diffusion VLA 做 end-to-end value-gradient 时，如何固定 committed prefix 并只更新 future segment，而不破坏 generative trajectory consistency？
-8. 真实上线是否需要 conservative checkpoint selection，避免 box-opening 式 early degradation？
-
-### Takeaway
-
-SmoothRL 给异步机器人 RL 提供了一个可迁移的建模原则：
-
-$$
-\boxed{
-\text{critic conditioning}
-=
-\text{产生 reward 的完整已执行动作}
-}
-$$
-
-$$
-\boxed{
-\text{actor gradient support}
-=
-\text{既由当前 policy 生成、又实际进入环境的动作}
-}
-$$
-
-两者不必是同一时间跨度。这个原则在 fixed-latency residual actor 上成立得很清楚；论文下一步最需要的不是更多最终成功率，而是用受控实验确认：**若不做这种对齐，性能究竟会坏多少，以及 human BC、smoothness penalty 与 value gradient 各贡献多少。**
-
-### 相关笔记
-
-- [[Robot/VLA/PI/Pi_0.5综述|pi0.5 综述]]
-- [[RL/SAC_PPO_compare|SAC vs PPO]]
-- [[Robot/VLA/PI/Pi_star0.6论文问题解答|pi*0.6 / RECAP]]
-- [[Robot/WAM/DayDreamer论文综述与阅读重点|DayDreamer]]
-- [[Robot/VLA/ALOHA与ACT完整笔记|ALOHA 与 ACT]]
-
-### 来源边界
-
-- 本笔记依据用户提供 PDF 的正文、公式、Algorithm 1、Figure 1–8、Table 1、Limitations 和 References 整理。
-- PDF 不含附录；未发现独立 supplementary material。论文中没有报告的代码、超参数、intervention 统计与重复实验不作推测。
-- 成功率、平滑性和 teleoperation 数字均属于论文在 Astribot S1、自定义任务与 2026-08 模型版本上的结果，不用于推断通用 SOTA。
+**与 DayDreamer。** [[Robot/WAM/DayDreamer论文综述与阅读重点|DayDreamer]] 也在真实机器人上让采集与学习并行进行。不同的是，DayDreamer 用学到的世界模型在潜空间里想象，以提高数据利用率；SmoothRL 是无模型的块级 critic，关注的是推理流水线带来的动作身份问题。两者的并行结构相同，但 SmoothRL 多了一层并发：动作推理本身也与执行重叠。

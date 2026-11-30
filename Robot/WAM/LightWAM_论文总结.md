@@ -4,7 +4,7 @@ type: paper_note
 topic: world_action_model
 status: draft
 importance: high
-updated: 2026-08-27
+updated: 2026-11-30
 tags:
   - world-action-model
   - robot-manipulation
@@ -16,446 +16,398 @@ tags:
 
 # Light-WAM：高效世界动作模型与 StateFusionActionExpert
 
+> **论文**：Light-WAM: Efficient World Action Models with State-Fusion Action Decoding（arXiv 2026）· [Paper](https://arxiv.org/abs/2606.08242) · [Code](https://github.com/L1ziang/Light-WAM)
+> **作者**：Ziang Li, Dongzhou Cheng, Yibin Wang, Shiyue Wang, Xiaoyang Xu, Lingxuan Weng, Juan Wang, Jiaqi Wang（Wuhan University、Shanghai Innovation Institute、Southeast University、Fudan University、East China Normal University）
+> **任务与设定**：语言指令下的机器人操作模仿学习；在 LIBERO、RoboTwin 2.0 两个仿真 benchmark 和 IMETA Y1 双臂真机上评测；本笔记依据 arXiv v1（2026-06-06）
+> **阅读日期**：2026-11-30
+
 ## 精简版
 
 ### 一句话结论
 
-Light-WAM 的核心不是让机器人在测试时“想象未来”，而是把 future-video prediction 保留为训练期的表示学习监督；推理时使用冻结的 Wan2.1 视频 backbone、多层轻量适配状态和 StateFusionActionExpert，一次前向直接解码 action chunk。它的效率来自整套组合：冻结大 backbone、LoRA、稀疏 WAM adapter、未来视频 latent 下采样、VAE latent 缓存和直接动作头，而不只是缩小模型。
+Light-WAM 只把未来视频预测当作训练信号，用冻结的小视频模型和一次前向的回归动作头，把世界动作模型的推理从约 405 ms 降到 72 ms；在接近饱和的单臂 benchmark 上成功率不降，在更难的 50 任务双臂 benchmark 上则比前作低 15.5 个百分点。
 
-### 核心方法
+### 来龙去脉
 
-1. 以 Wan2.1-T2V-1.3B 作为冻结视频 backbone，用全层 LoRA 和第 8、16、24 层的瓶颈 WAM adapter 做轻量机器人域适配。
-2. 视频分支把未来视频编码到空间下采样后的 latent 中，用 flow matching 目标训练；动作分支只取当前观测的原分辨率 latent。
-3. StateFusionActionExpert 为每个选定 backbone 层设置 16 个 learned queries，通过 MHA 压缩 dense video tokens，再融合多层状态。
-4. 通过时间步 embedding 为每个 action step 解码动作序列；测试时不生成未来视频、不进行迭代式 action denoising。
+**问题。** 世界动作模型（World Action Model，WAM）在训练机器人策略时，让模型同时预测未来视频，借此学到物体怎样运动、任务进行到哪一步这类时序结构。但现有 WAM 建在数十亿参数的视频生成模型上，训练昂贵，单次推理要几百毫秒到几秒，很难直接当作闭环控制策略使用。
 
-### 关键结果
+**瓶颈。** 前作 Fast-WAM 已经表明，推理时不必真的生成未来视频，视频预测的价值主要在训练时塑造表示。可它的结构仍是为生成配置的：6B 参数几乎全部参与训练，视频监督在全分辨率上做，动作由一个迭代去噪的生成式动作专家产生，单次推理 405 ms 中有 357 ms 花在动作分支上。视频预测的角色已经变成训练信号，成本却仍按生成任务支付。
 
-- LIBERO 平均成功率 97.2%；在不使用 embodied pretraining 的方法中排名第一，总体排名第三，但 Long suite 为 93.0%，仍低于大模型 WAM。
-- RoboTwin 2.0 的 50-task 平均成功率为 76.4%，低于 Fast-WAM 的 91.9%，但高于表中 π0 和 X-VLA，说明轻量架构可用但并非复杂多任务场景的最优方案。
-- 相比 Fast-WAM，训练时加载参数从 6.73B 降至 1.99B、可训练参数从 6.02B 降至 0.44B；4×H100 上吞吐从 0.49 提升到 2.08 steps/s。
-- RTX 4090 上单次 action query 为 72.03ms、峰值显存 4.1GiB；消融显示 2× latent downsampling 与 latent cache 是重要的效率来源，learned queries 从 16 减到 8 会使 LIBERO-Spatial 从 98.2% 降到 95.4%。
+**洞察。** 作者认为，既然视频目标只用来塑造表示，它就不需要高保真：可以冻结预训练视频模型、只做轻量适配，并在降低分辨率的 latent 上监督；动作也不必从噪声中迭代采样，可以直接从骨干的中间表示一次回归出来。
 
-### 主要限制
+**做法。** Light-WAM 以冻结的 Wan2.1-1.3B 视频扩散模型为骨干，用 LoRA 和三个瓶颈 adapter 适配机器人数据。训练时，视频分支在空间降采样 2 倍的 latent 上预测未来；动作分支另以原分辨率的当前帧再前向一次，因为操作需要的细节经不起降采样。为了不再迭代去噪，名为 StateFusionActionExpert 的动作头在骨干的浅、中、深三层各用 16 个可学习 query 做注意力池化，融合成一个向量后一次输出整段动作。
 
-- 论文没有在去掉 future-video loss 的严格对照下单独证明视频监督的因果收益，Figure 3 也只是定性可视化。
-- RoboTwin 上明显落后于 Fast-WAM，且逐任务结果有较长尾；大容量模型和 embodied pretraining 对复杂多任务仍然重要。
-- 真实世界只评估 3 个双臂任务、每个任务 50 条 demonstration，且没有报告误差条、随机种子或更广泛的鲁棒性结果。
-- 没有训练或测试 LIBERO-Plus 等专门的 policy generalization/robustness benchmark，因此不能把 LIBERO 的高分直接解释为开放环境鲁棒性。
+**证据。** 在单张 RTX 4090 上，单次推理从 Fast-WAM 的 404.6 ms 降到 72.0 ms，几乎全部来自动作分支从 356.8 ms 降到 2.1 ms；训练吞吐提高 4.25 倍，主要来自 latent 缓存和视频降采样，单换小骨干反而让训练变慢（Table 3、4）。在单臂仿真 benchmark LIBERO 上，平均成功率 97.2%，与 Fast-WAM 的 97.0% 持平（Table 1）。但在 50 个双臂任务的 RoboTwin 2.0 上只有 76.4%，比 Fast-WAM 低 15.5 个百分点，也低于延迟相当、经过大规模机器人数据预训练的 π0.5；三个真机任务的成功率同样都低于 π0.5（Table 2、Fig. 4）。
+
+**边界。** 效率的来源被逐项拆清了，性能代价的来源却没有。论文没有去掉视频监督的对照，降采样后的视频训练是否还在帮助动作，没有直接证据；检验成功率的消融都在已接近满分的 LIBERO-Spatial 子集上做，RoboTwin 上 15.5 个百分点的差距来自小骨干、冻结、降采样还是回归式动作头，无法区分。
+
+![Figure 1: Light-WAM overview](LightWAM_论文总结-assets/figure-1-overview.png)
+
+整体结构：视频分支只在训练时运行，动作分支在训练和推理时都运行，两者共享适配后的骨干，读图说明见第 3 章。
 
 ### Takeaway
 
-Light-WAM 展示的是一种“训练时像 WAM、推理时像高效直接策略”的折中：未来视频预测帮助 backbone 学习时间结构，但部署链路只保留当前观测到动作 chunk 的单次前向。因此它适合作为低延迟、低显存的 WAM policy 基线，不应被理解为带有测试时 imagined rollout 或显式模型预测控制能力的 world model planner。
+> 给世界动作模型降成本，要按分支和 token 数记账，而不是按参数量：本文的提速来自去掉重型的迭代动作头和减少视频 token，换成更小的骨干反而因为 VAE 更密而变慢；而这些压缩的性能代价，在接近满分的 LIBERO 上看不出来，要到更难的多任务 benchmark 才暴露。
 
-## 论文信息
+---
 
-- **论文**：Light-WAM: Efficient World Action Models with State-Fusion Action Decoding
-- **作者**：Ziang Li、Dongzhou Cheng、Yibin Wang、Shiyue Wang、Xiaoyang Xu、Lingxuan Weng、Juan Wang、Jiaqi Wang
-- **版本**：arXiv:2606.08242v1，2026-06-06
-- **代码**：https://github.com/L1ziang/Light-WAM
-- **基础模型**：Wan2.1-T2V-1.3B
-- **评测**：LIBERO、RoboTwin 2.0、IMETA Y1 双臂机器人
-- **阅读日期**：2026-08-27
+## 1. 背景与问题
 
-## 阅读结论
+本文研究语言指令下的机器人操作策略。策略每次读取当前的多相机画面、一条语言指令和机器人的本体状态，输出接下来 K 步的动作。一次输出多步动作的做法叫动作块（action chunk）；执行完一块再查询下一块，可以减少策略的调用次数。在 RoboTwin 2.0 上，一块是 24 步、每步 14 维的双臂动作（App. A）。监督信号来自示范轨迹：动作本身，以及同一段示范中的未来画面，因此不需要额外标注。主要指标是任务成功率；作为一篇效率论文，它还报告可训练参数量、训练吞吐、单次推理延迟和峰值显存（§4.1）。
 
-Light-WAM 解决的是一个很具体的工程问题：WAM 通过 future-video prediction 获得比纯动作监督更强的时间结构，但大多数 WAM 把视频生成和动作生成都放进重型 generative pipeline，导致训练和闭环推理昂贵。论文沿用 Fast-WAM 提出的重要观察——未来视频不一定需要在测试时生成——并进一步把成本拆开处理：
+这类策略的主流是视觉-语言-动作模型（Vision-Language-Action，VLA）：从预训练的视觉语言模型出发，把图像和指令映射到动作。本文反复用作对照的 [[Robot/VLA/PI/Pi_0.5综述|π0.5]] 就是一个 VLA，它先在大规模机器人数据上预训练，再用一个以 flow matching 训练的动作专家生成动作。Flow matching 是一种生成模型的训练方法：给干净数据加噪，训练网络预测把带噪样本推回数据的速度；生成时从纯噪声出发，沿预测的速度走若干步。所以用它生成动作，每次查询都要迭代多步。
 
-- 训练期仍保留视频分支，以免丢掉 temporal representation supervision。
-- 对视频监督使用空间下采样 latent，减少时空 token 数量。
-- 对动作分支保留当前观测的原分辨率 latent，避免下采样损害精细操作信息。
-- 不再使用重型迭代式 generative action expert，而是把多层 backbone 状态压缩后直接输出动作 chunk。
+世界动作模型（WAM）在动作监督之外，再让模型预测未来视频。作者认为，未来视频告诉模型场景会怎样变化，迫使表示编码物体运动、交互动力学和任务进度，而只用动作监督时，这些结构只能被隐式地学到（§1、§2）。WAM 通常建在预训练的视频生成模型上，例如本文的骨干 [[Video/Wan2.1技术报告|Wan2.1]]。它先用变分自编码器（VAE）把视频压缩成时空 latent，再用 Transformer 在 latent 上做 flow matching 生成视频。
 
-因此，Light-WAM 的主要贡献更接近 WAM 的系统级重构和效率配方，而不是一个新的显式环境动力学模型。它证明了在 LIBERO 这类相对饱和的 benchmark 上，可以用 0.44B 可训练参数维持很高的成功率；但 RoboTwin 和真实世界结果同时说明，去掉测试时视频生成、压缩表示和减少可训练容量，会在复杂多任务和部分真实任务上付出性能代价。
+论文特别标注每个方法是否使用具身预训练（embodied pretraining，EPT），即在大规模机器人数据上预训练，因为这会显著影响下游成功率（§4.1）。Light-WAM 不使用 EPT，它唯一的预训练来自 Wan2.1 在通用视频上的生成训练。
 
-## 关键图表
+评测用了两个仿真 benchmark 和一组真机任务。LIBERO 是单臂仿真操作 benchmark，官方分为 Spatial、Object、Goal、Long 四个子集，其中 Long 由多步的长时程任务组成。RoboTwin 2.0 是双臂仿真 benchmark；本文沿用前作的多任务协议，用 2,500 条干净场景示范和 25,000 条随机化场景示范训练一个覆盖 50 个任务的策略，再分别在干净和随机化两种设置下评测（§4.1）。真机实验用 IMETA Y1 双臂机器人，三个任务各采集 50 条示范（§4.7）。
 
-### Figure 1：共享 backbone、分离训练与推理路径
+这个问题重要，是因为 WAM 的训练收益要变成可部署的策略，必须先跑得动。闭环控制要求每次查询足够快，而现有 WAM 的显存、训练成本和推理延迟都很高（§1）。
 
-![图 1：Light-WAM 总体架构](LightWAM_论文总结-assets/figure-1-overview.png)
+## 2. 现有方法为什么不够
 
-图中最重要的分界是：future-video branch 只在训练期对下采样 latent 做监督；action branch 在训练和推理都存在，读取当前观测的原分辨率 latent。第 8、16、24 层的 adapted states 经过 learned-query pooling 后融合，再由 StateFusionActionExpert 直接输出动作。该图能证明数据流设计，但不能单独证明每个组件的性能贡献。
+现有 WAM 大致有两种用法。第一种在推理时也生成未来：8B 的 Motus 和 5.3B 的 LingBot-VA 同时生成未来视频和动作，在单张 RTX 4090 上一次查询分别要 2.1 s 和 3.2 s（Table 4）。第二种以 6B 的 Fast-WAM 为代表，只在训练时预测视频，推理时跳过视频生成，一次查询降到 404.6 ms（Table 4）。Fast-WAM 的结论正是本文的出发点：测试时生成未来视频不是好性能的必要条件，视频预测的主要价值可能在训练时的表示学习（§1）。
 
-### Figure 2：RoboTwin 上的效率—性能位置
+Fast-WAM 是最合适的对照。它和本文一样建在 Wan 系列视频模型上，一样不使用 EPT，推理时也只输出动作；在 RoboTwin 2.0 上，它是所有不用 EPT 的方法中最强的（Table 2）。它的代价分布在训练和推理两端。训练时，6.73B 参数中有 6.02B 参与更新，在 4 张 H100、全局 batch 64 的设置下每张卡占用 70.7 GiB 显存，每秒只能走 0.49 步（Table 3）。推理时，视觉分支只用 36.0 ms，动作分支却要 356.8 ms，占整次查询的 88%；作者把它归因于迭代式的动作预测（Table 4，§4.4）。
 
-![图 2：效率与性能对比](LightWAM_论文总结-assets/figure-2-efficiency-performance.png)
+这些成本的根源在于，视频预测的角色变了，结构却没有跟着变。Fast-WAM 已经把视频预测从推理时生成未来，降为训练时的辅助信号；可动作仍由一个生成模型从噪声中迭代采样，视频监督仍在全分辨率 latent 上做，骨干仍整体微调。这三处都是为生成任务配置的，而一个训练信号用不到生成的保真度。
 
-Light-WAM 位于低延迟、低显存区域，同时 RoboTwin 平均成功率约为 76.4%；Fast-WAM 的性能更高但延迟和显存开销也明显更大，带 embodied pretraining 的大模型 WAM 进一步偏向高性能、高成本一侧。这里的散点图是汇总视图，精确数字以 Table 2–4 为准。
+这些成本也不能靠加算力解决。推理延迟由单次查询内的串行计算决定：动作要一步步去噪，多加几张卡并不能缩短这条链，减少去噪步数通常又要牺牲生成质量。训练成本则随视频 token 数和可训练参数量增长，加卡只能提高吞吐，不能降低总花费。
 
-### Figure 3：未来视频与 learned-query 的定性分析
+不过，迭代本身不一定慢。π0.5 同样用 flow matching 迭代生成动作，在 RTX 4090 上一次查询约 76 ms（Table 4，引自 [37]）。我的理解是，问题不在“迭代”本身，而在 Fast-WAM 的动作专家每一步都很重；这一步为什么重，论文没有拆解。
 
-![图 3：未来视频预测和 learned-query 可视化](LightWAM_论文总结-assets/figure-3-qualitative.png)
+于是作者的出发点是：保留未来视频这个训练信号，把所有为生成付费的环节换成更便宜的版本，再看性能能保留多少。
 
-上半部分显示预测未来帧在 downsampled latent 训练下更平滑，但仍能捕捉主要运动和场景变化；下半部分显示第 8、16、24 层的 query attention 倾向于关注不同区域，例如被操作物体、夹爪和目标区域。它支持“多层状态可能互补”的解释，但属于少量定性样例，不能作为动作性能因果证据。
+## 3. 核心洞察与整体思路
 
-### Figure 4：真实双臂任务的非单调结果
+作者的洞察是对 Fast-WAM 结论的进一步推演。如果视频预测只是训练信号，它只需要把时序结构写进骨干的权重，不需要生成看得清的视频；因此骨干可以冻结、只做轻量适配，视频监督也可以降低分辨率（§1、§3.1）。推理时既然不看未来，动作头也就只需读出骨干对当前画面的表示，作者于是直接从骨干的多层中间状态一次回归出动作，不再迭代去噪（§3.1）。作者没有讨论回归头放弃了什么，4.3 节会说明，它放弃的是表达多峰动作分布的能力。
 
-![图 4：真实世界双臂任务与成功率](LightWAM_论文总结-assets/figure-4-real-world.png)
+相对 Fast-WAM，Light-WAM 保留了两样东西：训练时的未来视频监督，以及推理时只输出动作。改动有四处。第一，骨干换成冻结的 Wan2.1-T2V-1.3B，只训练 LoRA 和三个 adapter；Fast-WAM 用的是几乎整体参与训练的 Wan2.2-TI2V-5B（§4.4，Table 3）。第二，视频监督改在空间降采样 2 倍的 latent 上做。第三，动作头从 DiT 换成一次前向的 StateFusionActionExpert；DiT 指用 Transformer 实现的扩散或 flow matching 去噪网络，需要迭代多步（Table 3）。第四，训练时直接读取预先缓存的 VAE latent，不再在线编码图像，这是一项纯工程优化（App. B）。
 
-论文在 IMETA Y1 上比较 Light-WAM 和 π0.5：任务 1 中 Light-WAM 为 93%，高于 π0.5 的 67%；任务 3 中 Light-WAM 为 53%，反而低于 π0.5 的 60%；任务 2 的图中 Light-WAM 约为 100%，π0.5 为 87%。这比“真实世界全面领先”的叙述更重要：Light-WAM 的效率优势并不保证在每一种操作模式上都带来成功率优势。样本只有三个任务、每任务 50 条 demonstration，且未给出误差条，因此应把它视为初步可行性证据。
+下图给出整体结构。读图时关注两点：视频分支和动作分支走同一个适配后的骨干；动作头只读取第 8、16、24 层的中间状态，视频头读取最后一层的输出。
 
-## 问题与对照基线
+![Figure 1: Light-WAM overview](LightWAM_论文总结-assets/figure-1-overview.png)
 
-### WAM 相比普通 VLA 多了什么
+**读图：** 左侧两个输入分别是降采样的视频 latent $\bar z_{\text{vid}}$ 和原分辨率的当前帧 latent $z_{\text{act}}$，浅蓝箭头是视频路径，红色箭头是动作路径。中间放大的是骨干的第 $\ell$ 层：Transformer block $F_\ell$ 读取上一层状态 $H_{\ell-1}$ 和条件 $C$，输出再经过 adapter $A_\ell$ 的残差修正，得到 $H_\ell$。红色虚线框是 StateFusionActionExpert：每层一组 query $Q_\ell$ 对 $H_\ell$ 做多头注意力，三层的结果平均、融合后输出动作。图把两个输入画得像是一次前向；按 Algorithm 1，训练时骨干其实前向两次，一次处理带噪的降采样视频，一次处理当前帧。这是结构示意图，不能说明方法有效。
 
-普通 VLA 主要学习从视觉、语言和本体状态到动作的映射，时间结构需要由动作数据中的隐式相关性学习。WAM 在动作回归之外增加未来视频预测目标，让 backbone 还需要解释物体运动、交互动力学和任务进度。
+第 4 章沿数据流展开，每一节回答上一节留下的问题：4.1 怎样在不训练骨干的前提下适配机器人数据；4.2 怎样让视频监督变便宜，又不让动作看到模糊的画面；4.3 怎样在一次前向中从稠密的视觉 token 读出动作，以及这样做放弃了什么；4.4 汇总训练和推理流程。
 
-Light-WAM 的问题定义可以写成：
+## 4. 方法：每一步为什么这样设计
+
+### 4.1 冻结骨干与轻量适配：保留视频先验，只训练少量参数
+
+方法要解决的第一个问题是：骨干既要带着视频模型对时序的理解，又要便宜到 4 张 GPU 就能训练。作者选择 Wan2.1-T2V-1.3B，一个 13 亿参数的文本生成视频模型（§3.2）。输入图像先经过 Wan 的 VAE 变成 latent $z$，再由 patch 嵌入层切成 $N$ 个时空 token，得到初始状态 $H_0\in\mathbb R^{B\times N\times d}$（Eq. 2）。语言指令编码成文本 token，本体状态投影到同一维度后接在末尾，组成条件 $C=[c_1,\dots,c_L,c_{\text{prop}}]$，其中 $L=128$（Eq. 3，Algorithm 1）。骨干的每个 block 通过交叉注意力读取 $C$：这原本是 Wan 注入文本的通道，现在本体状态也走这条路。
+
+为了保住预训练的视频先验，原始权重全部冻结，适配分两层。第一层是 LoRA：给冻结的权重矩阵加一个可训练的低秩增量，作用在所有 block 的自注意力、交叉注意力和前馈层上（App. A）。第二层是 WAM adapter，只插在第 8、16、24 层：
 
 $$
-\hat{A}=\pi_{\phi}\big(h_{\theta}(o,l,p)\big),
+U_\ell=F_\ell(H_{\ell-1},C),\qquad
+H_\ell=\begin{cases}U_\ell+A_\ell(U_\ell), & \ell\in\mathcal I\\[2pt] U_\ell, & \text{otherwise}\end{cases},\qquad
+A_\ell(x)=\gamma\,W^{\text{up}}_\ell\,\sigma\big(W^{\text{down}}_\ell x\big)
 $$
 
-其中 $o$ 是当前观测，$l$ 是语言指令，$p$ 是 proprioception，$h_{\theta}$ 是适配后视频 backbone 的多层表示，$\pi_{\phi}$ 是 StateFusionActionExpert。
+其中 $\mathcal I=\{8,16,24\}$；$A_\ell$ 先把隐状态压到 256 维再映射回来，缩放系数 $\gamma=1$（Eq. 4，App. A）。adapter 插在哪几层，动作头就读哪几层，所以它的作用是在动作头读取的位置额外提供一些机器人域的适配能力（§3.2）。
 
-### 论文真正对比的路线
+参数账很能说明这套设计。Light-WAM 共 1.99B 参数，其中冻结的骨干约 1.42B、VAE 约 0.13B；可训练的 0.44B 里，动作头占 351M，约 80%，LoRA 占 87M，三个 adapter 合计只有 2.4M，视频预测头只有 0.1M（Table 6）。所以“0.44B 可训练参数”主要是冻结骨干的结果，动作头本身并不小，它的“轻”指计算只走一次，而不是参数少。另外，表中没有文本编码器，推理延迟也是在缓存语言上下文的条件下测的（Table 4）；Wan2.1 原生的文本编码器是 umT5，这部分不在 2B 的统计之内。
 
-论文并不主张测试时需要生成未来视频，也不把 Light-WAM 设计成显式的 model-based planner。它的直接对照是：
+这里引入一个隐含假设：一个在通用视频上训练的文生视频模型，对单帧机器人画面也能给出有用的表示，而机器人特有的视觉细节，可以由 87M 的 LoRA 和三个小 adapter 补上。它在什么场景下会失效，见第 6 章。
 
-- **Fast-WAM**：已经表明未来视频分支可以只作为训练期监督；Light-WAM 延续这个推理侧选择，并进一步压缩训练侧成本。
-- **Motus、LingBot-VA**：代表视频—动作联合生成的更大 WAM，性能和容量更强，但推理代价高。
-- **π0、π0.5、X-VLA 等 VLA**：代表 action-only 或 VLA 路线；其中部分方法使用 embodied pretraining，和 Light-WAM 的训练条件并不完全相同。
+骨干冻结之后，训练成本的大头转到视频监督本身：每一步都要在整段未来视频的 token 上做一次 flow matching。而换成 Wan2.1 恰恰让这件事更贵了，下一节说明原因和对策。
 
-所以 Light-WAM 的核心问题不是“能否超过所有 VLA/WAM”，而是：在保留 WAM 训练监督的前提下，能否把 action-only 部署做得足够快、足够省显存，同时在常用 manipulation benchmark 上保持可用性能。
+### 4.2 低分辨率的视频监督：让训练信号变便宜，但不让动作看模糊的画面
 
-## 方法详解
+视频监督变贵，是因为 VAE 的压缩率不同。Wan2.1 的 VAE 在空间上压缩 8×8，Fast-WAM 所用 Wan2.2-TI2V-5B 的 VAE 压缩 16×16；前者的数字见 Wan2.1 笔记，后者来自 Wan2.2 的模型卡。作者也指出 Wan2.1 VAE 产生的 latent 网格更密（§4.4）。两者的 DiT 都再做 2×2 的 patch 化，所以同样分辨率的画面，Wan2.1 骨干要处理的视觉 token 约是 Wan2.2-5B 的 4 倍（笔者按公开配置推算）。换句话说，骨干参数少了约四分之三，每帧的 token 却变成了 4 倍。
 
-### 输入与总体数据流
+视频监督的数据这样构造：在 RoboTwin 上，三路相机画面拼成一张画布，取当前帧及之后每隔 4 步的一帧，共 $I_0,I_4,\dots,I_{32}$ 九帧，编码成视频 latent $z_{\text{vid}}$（Algorithm 1）。Wan 的 VAE 对首帧单独编码，之后每 4 帧合成一个 latent 帧，所以这是 1 个当前 latent 帧加 2 个未来 latent 帧，覆盖之后的 32 步（笔者按该规则推算）。
 
-RoboTwin 训练伪代码（Appendix Algorithm 1）中的默认流程是：
-
-1. 从三路相机画面构造 canvas video，并以 stride 4 取样：$V_{\mathrm{sub}}=[I_0,I_4,\ldots,I_{32}]$。
-2. 用 Wan2.1 VAE 得到视频 latent $z_{\mathrm{vid}}$；训练时优先读取缓存的 VAE latent。
-3. 将语言 token 与投影后的 proprioception 拼成 cross-attention context：
-
-   $$
-   C=[c_1,\ldots,c_L,c_{\mathrm{prop}}].
-   $$
-
-4. 视频分支对整个 latent 做空间下采样并执行 flow matching。
-5. 动作分支只取当前观测：
-
-   $$
-   z_{\mathrm{act}}=z_{\mathrm{vid}}^{(0)},
-   $$
-
-   不执行视频分支使用的额外空间下采样。
-6. 适配后 backbone 输出多个中间状态，经 StateFusionActionExpert 解码动作 chunk。
-
-这一拆分使视频监督和动作精度共享同一个视觉先验，却不要求动作推理承担未来视频生成的 token 和迭代开销。
-
-### Wan2.1 backbone 与轻量适配
-
-Wan2.1-T2V-1.3B 的原始 backbone 参数被冻结。论文在两处加入可训练适配：
-
-- **LoRA**：作用于所有 backbone block 的 self-attention、cross-attention 和 feed-forward projections。
-- **稀疏 WAM adapter**：插入第 8、16、24 层。每个 adapter 是 256 维 bottleneck 的残差 MLP：
-
-  $$
-  A_{\ell}(x)=\gamma W_{\ell}^{\mathrm{up}}
-  \sigma\left(W_{\ell}^{\mathrm{down}}x\right),
-  \qquad \gamma=1.0.
-  $$
-
-  对被选中的层：
-
-  $$
-  U_{\ell}=F_{\ell}(H_{\ell-1},C),\qquad
-  H_{\ell}=U_{\ell}+A_{\ell}(U_{\ell}).
-  $$
-
-动作头读取：
+降低成本的办法是在 latent 上做空间降采样。记 $\bar z_{\text{vid}}=D(z_{\text{vid}})$ 为空间降采样 2 倍后的 latent，$\bar z_t$ 为它在 flow matching 时间 $t$ 上的加噪版本，视频分支的损失是
 
 $$
-H=\{H_{\ell}\}_{\ell\in\{8,16,24\}}.
+\mathcal L_{\text{video}}=\big\|G^{\text{vid}}_\theta(\bar z_t,t,C)-u_t\big\|_2^2
 $$
 
-这不是只取最后一层特征，而是让动作头看到不同深度的 visual representation。论文的解释是，浅层、中层和深层可能分别包含更细的局部信息、交互信息和任务级信息；Figure 3 对这一点给出了定性支持。
+其中 $G^{\text{vid}}_\theta$ 是适配后的骨干加视频预测头，$u_t$ 是 flow matching 的速度目标（Eq. 6）。降采样后的第一个 latent 帧在 $\bar z_t$ 中保持干净，作为当前观测的条件，模型只需预测之后的帧（§3.3）。空间两个方向各降一半，token 数降为四分之一。我的理解是，这样一来视频分支的 token 密度大致回到了 Fast-WAM 的水平，降采样首先抵消的是换 VAE 带来的额外成本；论文没有给出两边的输入分辨率，无法精确核对。
 
-### 未来视频分支：低成本的训练期监督
+作者认为这样做不会丢掉视频监督的价值：视频分支的任务是让骨干学会场景如何变化，而不是画出清晰的未来（§3.3）。Fig. 3 的定性结果显示，降采样训练出的预测更模糊，但主要运动和场景变化仍在（§4.6，见 5.4 节）。
 
-令 $D(\cdot)$ 表示空间下采样，视频分支使用：
+但降采样带来一个新问题：操作需要精确的位置信息，如果动作也从降采样的画面读取，细节会丢失。所以动作分支不跟着降采样。它取原分辨率 latent 的第一帧，即当前观测 $z_{\text{act}}=z^{(0)}_{\text{vid}}$，让骨干单独前向一次（Eq. 7，Algorithm 1）。作者的说法是，原分辨率的当前观测正是操作所需要的（§3.3）。
 
-$$
-\bar{z}_{\mathrm{vid}}=D(z_{\mathrm{vid}}).
-$$
+这个设计有一个容易忽略的后果。训练时骨干前向两次：一次处理带噪的降采样视频，计算视频损失；一次处理干净的原分辨率当前帧，计算动作损失。动作头从不读取视频那次前向的特征，而视频预测头只有 0.1M 参数，所以视频损失影响动作的途径，基本只剩两次前向共享的 LoRA 和 adapter 权重。我的理解是，“视频监督塑造表示”在这里是一种相当间接的耦合，它是否真的起作用，5.4 节会检查。
 
-在 flow matching 时间 $t$ 上构造扰动 latent $\bar{z}_t$，并固定下采样后的第一帧作为 observation anchor。视频 prediction head 的损失是：
+这一节引入两个隐含假设：帮助动作的时序信息在 2 倍降采样后仍然学得到；通过共享权重学到的时序结构，能迁移到只看单帧的动作前向。它们的后果见第 6 章。
 
-$$
-\mathcal{L}_{\mathrm{video}}
-=\left\|G_{\theta}^{\mathrm{vid}}(\bar{z}_t,t,C)-u_t\right\|_2^2,
-$$
+### 4.3 StateFusionActionExpert：一次前向读出动作
 
-其中 $u_t$ 是 flow matching target。
+有了原分辨率的当前帧表示，剩下的问题是怎样把它变成动作。动作分支拿到的是三层骨干状态 $\{H_8,H_{16},H_{24}\}$，每层都是与画面 token 一样多的稠密向量。迭代式的动作专家要在每一步去噪中反复处理这些条件，Light-WAM 需要的则是一个固定大小、只算一次的接口。
 
-动作分支不共享这个下采样：
+接口的第一步是按层做注意力池化。对每一层，模型学习一组 query $Q_\ell\in\mathbb R^{N_q\times d}$，让它们对该层的全部 token 做多头注意力，再把 $N_q$ 个输出取平均并做层归一化。公式中的 MHA 和 LN 分别指这两步：
 
 $$
-z_{\mathrm{act}}=z_{\mathrm{vid}}^{(0)}.
+P_\ell=\operatorname{MHA}(Q_\ell,H_\ell,H_\ell),\qquad
+s_\ell=\operatorname{LN}\Big(\frac{1}{N_q}\sum_{j=1}^{N_q}P_{\ell,j}\Big)
 $$
 
-也就是说，论文的效率设计并非简单地“所有输入都降采样”：未来视频预测可以牺牲一部分空间细节，当前操作观测则保留原分辨率。这是性能—计算折中的关键位置。
+默认每层 $N_q=16$ 个 query、8 个注意力头（Eq. 9，App. A）。作者把它与 Set Transformer 和 BLIP-2 中用可学习 query 压缩 token 的做法联系起来（§3.4）。但两者有一处关键差别：那些方法保留 $N_q$ 个输出 token，这里把它们平均成一个向量。所以每一层最终只向动作头传一个 $d$ 维向量；query 的数量不改变这个瓶颈的宽度，只改变有多少种注意力模式被平均在一起。这一点会影响 5.5 节对 query 消融的解读。
 
-### StateFusionActionExpert：把 dense tokens 压成动作状态
-
-对每一个选定的 backbone state $H_{\ell}$，论文学习一组 layer-specific query：
+接下来是融合与解码。三层的 $s_\ell$ 各自投影到 4608 维，拼接后投影成 6144 维的融合状态，再经过一个残差 MLP 块，得到 $h$（Eq. 10，App. A）。解码时，第 $k$ 个未来步有一个正弦步序嵌入 $e_k$，投影后加到 $h$ 上，再由输出 MLP 得到该步的动作（Eq. 11）：
 
 $$
-Q_{\ell}\in\mathbb{R}^{N_q\times d}.
+r_k=h+\psi(e_k),\qquad \hat a_k=\phi_{\text{out}}\big(\operatorname{LN}(r_k)\big),\qquad \hat A=[\hat a_1,\dots,\hat a_K]
 $$
 
-query 对该层的 dense video tokens 做多头注意力：
+所有步共享同一个 $h$，彼此之间没有交互，区别只在加上的步序嵌入。整个动作头只算一次，推理时耗时 2.1 ms（Table 4）。
+
+这个接口的代价来自训练目标。动作头用加权的逐步 L2 回归训练（见 4.4 节），输出是确定的：同一个输入只给出一个动作块，学到的是示范动作的条件均值。当同一画面下示范中有几种都对的做法，例如从左侧或右侧绕过障碍，均值可能落在两者之间，成为一个无效的动作。这正是 [[Robot/VLA/Diffusion Policy 概述|Diffusion Policy]] 等工作改用生成式动作头的原因。Light-WAM 用回归换来速度，隐含的假设是：给定当前画面时，示范动作基本是单峰的。另一个隐含假设来自池化：三层各一个向量，就足以承载操作所需的空间细节。论文没有讨论这两个假设，它们的后果见第 6 章。
+
+### 4.4 训练与推理流程汇总
+
+总损失是视频损失与动作损失之和：
 
 $$
-P_{\ell}=\operatorname{MHA}(Q_{\ell},H_{\ell},H_{\ell}),
-\qquad
-s_{\ell}=\operatorname{LN}
-\left(\frac{1}{N_q}\sum_{j=1}^{N_q}P_{\ell,j}\right).
+\mathcal L=\mathcal L_{\text{video}}+\lambda\,\mathcal L_{\text{action}},\qquad
+\mathcal L_{\text{action}}=\sum_{k=0}^{K-1}w_k\,\big\|\hat a_k-a_k\big\|_2^2
 $$
 
-默认 $N_q=16$，每层使用 8 个 attention heads。随后：
+Algorithm 1 中两项直接相加，相当于 $\lambda=1$；逐步权重 $w_k$ 的取值，论文没有给出（Eq. 12，Algorithm 1）。
 
-1. 每个 $s_{\ell}$ 映射到 4608 维；
-2. 第 8、16、24 层的结果拼接并投影为 6144 维 fused state；
-3. 经过一个 residual MLP；
-4. 为每个 action step 加入宽度为 256 的 sinusoidal step embedding；
-5. 输出头预测每一步动作。
+```text
+训练（每次迭代；4 张 H100；全局 batch：LIBERO 64，RoboTwin 128）
+  数据：读取缓存的 Wan2.1 VAE latent（RoboTwin：三路相机拼成画布，取 I0, I4, ..., I32 共 9 帧）
+  条件：C = [语言 token, 投影后的本体状态]
+  视频分支：latent 空间降采样 2 倍 → 首帧保持干净，其余加噪
+            → 适配后的骨干 + 视频头 → flow matching 损失
+  动作分支：原分辨率的当前帧 latent → 适配后的骨干再前向一次 → 取第 8/16/24 层状态
+            → 每层 16 个 query 注意力池化并取平均 → 融合 → 加步序嵌入 → 动作块 → 加权 L2
+  更新：L = L_video + L_action；只训练 LoRA、adapter、视频头、本体编码器和动作头
+推理（每次查询；单张 RTX 4090）
+  当前画面在线编码为单帧 latent → 骨干前向一次 → StateFusionActionExpert → 执行动作块
+  不生成未来视频，不迭代去噪，视频头不参与推理
+```
 
-一般形式为：
+优化器为 AdamW，学习率 1e-4，权重衰减 1e-2，余弦调度并预热 1,000 步（App. B）。RoboTwin 的模型训练 460K 步；LIBERO 按子集挑选 checkpoint，Spatial 和 Goal 用 60K 步，Object 用 12.5K 步，Long 用 80K 步（App. B）。训练时读取缓存的 latent，评测时则在线做 VAE 编码，所以 Table 4 的推理延迟包含编码时间。
 
-$$
-r_k=h+\psi(e_k),\qquad
-\hat{a}_k=\phi_{\mathrm{out}}\big(\operatorname{LN}(r_k)\big),
-\qquad
-\hat{A}=[\hat{a}_1,\ldots,\hat{a}_K].
-$$
+## 5. 实验：主张是否成立
 
-在 RoboTwin 2.0 中，动作头输出 $24\times14$ 的 action chunk。learned-query pooling 是一个显式信息瓶颈：它减少动作头接收的 token 数量，但如果 query 太少，也可能丢掉夹爪、物体和目标之间的细粒度关系。
+主线要成立，需要以下主张为真：
 
-### 训练目标与推理路径
+- **C1：** 去掉为生成付费的环节之后，训练和推理成本大幅下降。这是主线的核心结论，还要追问收益具体来自哪个设计。
+- **C2：** 在 LIBERO 上，这些压缩不损失成功率。这是“便宜的训练信号加一次回归就够用”的最低要求。
+- **C3：** 在更难的 RoboTwin 2.0 多任务和真机上，性能仍然可用。它检验主线的适用范围。
+- **C4：** 降采样后的视频联合训练仍然保留了表示上的收益。这是洞察的前提。
+- **C5：** StateFusionActionExpert 的设计选择是必要的，即读取多层、使用足够多的 query。它检验 4.3 节的设计。
 
-总损失为：
+阅读下面的结果前要知道：论文的所有成功率都没有报告随机种子、方差或每个任务的评测回合数。
 
-$$
-\mathcal{L}
-=\mathcal{L}_{\mathrm{video}}
-+\lambda\mathcal{L}_{\mathrm{action}}(\hat{A},A).
-$$
+### 5.1 C1：成本大幅下降，但不是因为骨干变小
 
-Appendix Algorithm 1 将 action loss 展开为带时间权重的逐步 L2 回归：
+训练效率的证据是 Table 3。作者在 4 张 H100、全局 batch 64 的设置下，比较了从 Fast-WAM 到 Light-WAM 之间的几个配置。下表按行与行之间的差别，标注了每一步改了什么：
 
-$$
-\mathcal{L}_{\mathrm{action}}
-=\sum_{k=0}^{K-1}w_k\|\hat{a}_k-a_k\|_2^2.
-$$
+| 配置 | 动作头 | latent 缓存 | 视频降采样 | 加载参数 | 可训练参数 | 显存/卡 | steps/s | 相对 Fast-WAM |
+|---|---|:---:|:---:|---:|---:|---:|---:|---:|
+| Fast-WAM | DiT | 否 | 1× | 6.73B | 6.02B | 70.7 GiB | 0.49 | 1.00× |
+| 换成冻结的 Wan2.1-1.3B 骨干 | DiT | 否 | 1× | 2.28B | 0.73B | 58.9 GiB | 0.43 | 0.88× |
+| 再换动作头 * | StateFusion | 否 | 1× | 1.99B | 0.44B | 48.6 GiB | 0.56 | 1.14× |
+| 再加 latent 缓存 * | StateFusion | 是 | 1× | 1.99B | 0.44B | 48.2 GiB | 0.86 | 1.76× |
+| 再加 2× 降采样，即 Light-WAM | StateFusion | 是 | 2× | 1.99B | 0.44B | 43.1 GiB | 2.08 | 4.25× |
 
-训练时需要同时计算视频和动作两条路径；推理时只执行 Appendix Algorithm 2：
+带 * 的两行为了避免显存溢出，改用每卡 batch 8 加 2 步梯度累积（Table 3 脚注）。把相邻两行的 steps/s 相除，可以得到每一步的贡献：换骨干 0.88×，换动作头 1.30×，latent 缓存 1.54×，2 倍降采样 2.42×，四者相乘即 4.25×（笔者计算）。
 
-1. 将当前相机观测编码为单帧 latent；
-2. 构造语言和 proprioception context；
-3. 运行一次 adapted video backbone；
-4. 收集第 8、16、24 层状态；
-5. 直接预测并执行 action chunk。
+**作者认为与证据显示的不同。** 论文把“紧凑的视频骨干”列为 Light-WAM 的第一个效率来源（§1、§3.1）。Table 3 显示，即使骨干同时被冻结，单换小骨干仍让训练变慢；作者也承认这一点，并归因于 Wan2.1 VAE 的 latent 网格更密（§4.4，见 4.2 节）。训练提速的主要来源是 latent 缓存和视频降采样：前者是任何 WAM 都能用的工程优化，后者在 token 数上首先抵消了换 VAE 的代价。小骨干真正带来的是显存和参数量的下降：每卡显存从 70.7 GiB 降到 43.1 GiB，加载参数从 6.73B 降到 1.99B，即 3.4 倍；可训练参数从 6.02B 降到 0.44B，即 13.7 倍，这主要来自冻结（Table 3、6）。
 
-没有 test-time future-video rollout，也没有迭代式 generative action denoising。因此，Light-WAM 的“world”能力主要体现为训练时塑造视觉表示，而不是部署时进行未来状态搜索。
+推理效率的证据是 Table 4。作者在单张 RTX 4090（48 GB）上测量单次动作查询，语言上下文已缓存，计时包含 VAE 编码和策略前向，不含仿真器与 I/O：
 
-## 训练设置与参数组成
+| 模型 | 参数 | 推理时预测 | VAE 编码 | 视觉分支 | 动作分支 | 峰值显存 | 整体延迟 |
+|---|---:|---|---:|---:|---:|---:|---:|
+| π0.5 | 3B | 仅动作 | – | – | – | > 8 GiB | 76 ms * |
+| LingBot-VA | 5.3B | 视频 + 动作 | 223.8 ms | – | – | 18.9 GiB | 3214.14 ms |
+| Motus | 8B | 视频 + 动作 | 16.1 ms | – | – | 20.6 GiB | 2148.68 ms |
+| Fast-WAM | 6B | 仅动作 | 11.3 ms | 36.0 ms | 356.8 ms | 12.7 GiB | 404.62 ms |
+| Light-WAM | 2B | 仅动作 | 12.7 ms | 56.5 ms | 2.1 ms | 4.1 GiB | 72.03 ms |
 
-### 训练配置
+带 * 的 π0.5 数字引自另一篇同样在 RTX 4090 上测量的论文 [37]，不是本文重新测量的（Table 4 脚注）。
 
-- 优化器：AdamW
-- 学习率：$1\times10^{-4}$
-- weight decay：$1\times10^{-2}$
-- 学习率策略：cosine，1000 steps warmup
-- 硬件：4× NVIDIA H100
-- LIBERO global batch size：64
-- RoboTwin 2.0 global batch size：128
-- 训练：缓存 Wan2.1 VAE latent，避免在线 VAE 编码进入训练循环
-- 评估：重新在线执行 VAE 编码，因此训练吞吐和部署延迟不能直接等价
-- 可训练部分：backbone LoRA、WAM adapters、video prediction head、proprio encoder、StateFusionActionExpert
+**反直觉之处：** Light-WAM 的视觉分支比 Fast-WAM 慢，56.5 ms 对 36.0 ms，尽管它的骨干只有对方的约四分之一。整体延迟从 404.62 ms 降到 72.03 ms，约 5.6 倍，全部来自动作分支从 356.8 ms 降到 2.1 ms。我的理解是，视觉分支变慢与训练时的现象同源：动作分支读取原分辨率的 Wan2.1 latent，token 比 Wan2.2-5B 更密。所以无论训练还是推理，提速都不来自骨干变小，而来自去掉迭代式的动作生成和减少视频 token。
 
-### 参数分解
+**说明了什么。** 在论文给定的测量口径下，Light-WAM 的单次推理约为 Fast-WAM 的 1/5.6，峰值显存约为 1/3，每步训练吞吐是 4.25 倍；逐项替换和分支计时，还把这些收益落到了具体的设计上。这是全文证据最扎实的一环。
 
-| 组件 | 总参数 | 可训练 | 冻结 |
-|---|---:|---:|---:|
-| Frozen video backbone | 1418.90M | 0.00M | 1418.90M |
-| Backbone LoRA | 87.49M | 87.49M | 0.00M |
-| WAM adapters | 2.37M | 2.37M | 0.00M |
-| Video prediction head | 0.10M | 0.10M | 0.00M |
-| StateFusionActionExpert | 351.03M | 351.03M | 0.00M |
-| Proprio encoder | 0.04M | 0.04M | 0.00M |
-| Wan VAE | 126.89M | 0.00M | 126.89M |
-| **Total** | **1986.82M** | **441.03M** | **1545.79M** |
+**没说明什么。** 第一，4.25 倍是每一步的吞吐，不是达到同等性能的总训练成本。RoboTwin 的模型训练了 460K 步、全局 batch 128（App. B）；按 Table 3 的 133.3 samples/s 粗算，约需 4 张 H100 连续训练 5 天，但 Table 3 没有注明测量用的是哪个数据集（笔者计算）。Fast-WAM 训练了多少步，论文没有给出。第二，带 * 的两行与其他行的每卡 batch 不同，显存一列不能直接逐行比较。第三，与 π0.5 相比，Light-WAM 在延迟上没有优势，72.03 ms 对 76 ms，而且后者是跨论文的数字；所以“高效”是相对 WAM 而言的。第四，计时不含相机读取、控制 I/O 和文本编码，真机上的实际控制频率论文没有报告。
 
-“0.44B trainable”主要来自 StateFusionActionExpert（351.03M）和 LoRA（87.49M），不是 WAM adapter 本身。后者只有 2.37M，作用更像在选定深度提供机器人域的残差适配。
+### 5.2 C2：LIBERO 上成功率持平
 
-## 实验结果
+LIBERO 上，作者使用官方数据，报告四个子集的成功率，并把对照方法按是否使用 EPT 分开（§4.2）。下表转写自 Table 1 的主要行。OpenVLA-OFT 是用并行解码和 L1 回归微调的 7B VLA，Motus 和 LingBot-VA 见第 2 章：
 
-### LIBERO：高分，但 benchmark 较接近饱和
-
-| 方法 | 参数 | EPT | Spatial | Object | Goal | Long | Avg. |
+| 方法 | 参数 | EPT | Spatial | Object | Goal | Long | 平均 |
 |---|---:|:---:|---:|---:|---:|---:|---:|
-| π0.5 | 3B | w/ | 98.8 | 98.2 | 98.0 | 92.4 | 96.9 |
-| Motus | 8B | w/ | 96.8 | 99.8 | 96.6 | 97.6 | 97.7 |
-| LingBot-VA | 5.3B | w/ | 98.5 | 99.6 | 97.2 | 98.5 | 98.5 |
-| Fast-WAM | 6B | w/o | 97.0 | 99.4 | 96.6 | 94.8 | 97.0 |
-| **Light-WAM** | **2B** | **w/o** | **98.2** | **99.6** | **97.8** | **93.0** | **97.2** |
+| OpenVLA-OFT | 7B | 有 | 97.6 | 98.4 | 97.9 | 94.5 | 97.1 |
+| π0.5 | 3B | 有 | 98.8 | 98.2 | 98.0 | 92.4 | 96.9 |
+| Motus | 8B | 有 | 96.8 | 99.8 | 96.6 | 97.6 | 97.7 |
+| LingBot-VA | 5.3B | 有 | 98.5 | 99.6 | 97.2 | 98.5 | 98.5 |
+| Fast-WAM | 6B | 无 | 97.0 | 99.4 | 96.6 | 94.8 | 97.0 |
+| Light-WAM | 2B | 无 | 98.2 | 99.6 | 97.8 | 93.0 | 97.2 |
 
-Light-WAM 在不使用 embodied pretraining 的方法中排名第一，在全部比较方法中排名第三（Table 1, p.6）。它在 Spatial、Object、Goal 上都接近 98–100%，但 Long 为 93.0%，与 Motus 的 97.6%、LingBot-VA 的 98.5% 有明显差距。这提示轻量化策略在短、结构化任务上更容易保留性能，长时程任务仍需要更强容量或更丰富 embodied data。
+Light-WAM 平均 97.2%，在不用 EPT 的方法中排第一，在全部方法中排第三（Table 1）。和 Fast-WAM 相比，它在 Spatial 和 Goal 上各高 1.2 个百分点，在 Long 上低 1.8 个百分点；Long 子集上，用了 EPT 的 Motus 和 LingBot-VA 分别达到 97.6% 和 98.5%。作者把 Long 上的差距归因于模型容量（§4.2），没有实验检验。
 
-### RoboTwin 2.0：可用的 50-task policy，但复杂多任务性能有明显代价
+**说明了什么。** 在 LIBERO 上，冻结的小视频模型加回归动作头，不依赖任何机器人预训练，就能达到与 6B 的 Fast-WAM 以及 π0.5、OpenVLA-OFT 相当的平均成功率。
 
-RoboTwin 2.0 用一个策略覆盖 50 个双臂任务，训练数据包括 2,500 条 clean demonstrations 和 25,000 条 randomized demonstrations，分别报告 clean 与 randomized evaluation。
+**没说明什么。** 第一，LIBERO 已接近饱和：表中六个方法的平均成功率都在 96.9% 到 98.5% 之间。论文没有报告评测回合数；若按常见的每个子集 500 回合估算，97.2% 对 97.0% 只相差约 4 个成功回合，远在随机波动之内（笔者按假设的回合数做 Fisher 精确检验，p≈0.78）。第二，LIBERO 本身不检验回归头的短板：同样用回归的 OpenVLA-OFT 也达到 97.1%，所以这里持平，不说明放弃生成式动作头没有代价。第三，checkpoint 是按子集挑选的（见 4.4 节），论文没有说明挑选依据；LIBERO 没有独立的验证集，若按评测成功率挑选，数字会偏乐观（推断）。
 
-| 方法 | 参数 | EPT | Clean | Randomized | Avg. |
+### 5.3 C3：更难的多任务上明显落后，真机上也不占优
+
+RoboTwin 2.0 要求一个策略同时学会 50 个双臂任务，并应对随机化的视觉和物理条件；作者认为，这对只有 0.44B 可训练参数、又用直接回归动作头的模型更难（§4.3）。下表转写自 Table 2。π0 和 X-VLA 是另外两个用了 EPT 的 VLA；同一方法出现两行时，分别是有、无 EPT 的版本：
+
+| 方法 | 参数 | EPT | 干净 | 随机化 | 平均 |
 |---|---:|:---:|---:|---:|---:|
-| π0 | 3B | w/ | 65.9 | 58.4 | 62.2 |
-| π0.5 | 3B | w/ | 82.7 | 76.8 | 79.8 |
-| X-VLA | 0.9B | w/ | 72.9 | 72.8 | 72.9 |
-| Motus | 8B | w/o | 72.8 | 77.0 | 74.9 |
-| LingBot-VA | 5.3B | w/o | 80.6 | — | 80.6 |
-| Fast-WAM | 6B | w/o | 91.9 | 91.8 | 91.9 |
-| **Light-WAM** | **2B** | **w/o** | **76.4** | **76.3** | **76.4** |
+| π0 | 3B | 有 | 65.9 | 58.4 | 62.2 |
+| π0.5 | 3B | 有 | 82.7 | 76.8 | 79.8 |
+| X-VLA | 0.9B | 有 | 72.9 | 72.8 | 72.9 |
+| Motus | 8B | 有 | 88.7 | 87.0 | 87.8 |
+| Motus | 8B | 无 | 72.8 | 77.0 | 74.9 |
+| LingBot-VA | 5.3B | 有 | 92.9 | 91.5 | 92.2 |
+| LingBot-VA | 5.3B | 无 | 80.6 | – | 80.6 |
+| Fast-WAM | 6B | 无 | 91.9 | 91.8 | 91.9 |
+| Light-WAM | 2B | 无 | 76.4 | 76.3 | 76.4 |
 
-论文对 Light-WAM 的定位也是 “usable multi-task performance”，而不是 SOTA：它超过 π0 和 X-VLA，在没有 embodied pretraining 的 Motus 对照附近，但落后 Fast-WAM 15.5 个百分点（Table 2, p.6）。这也是论文“效率—性能 trade-off”比“全面替代大型 WAM”更准确的地方。
+Light-WAM 平均 76.4%，比 Fast-WAM 低 15.5 个百分点，也低于 π0.5 的 79.8% 和无 EPT 的 LingBot-VA 的 80.6%；它高于 π0、X-VLA 和无 EPT 的 Motus。论文的表述是“可用的多任务性能”，并承认不及 Fast-WAM（§4.3）。
 
-逐任务结果进一步显示平均数掩盖了长尾：
+逐任务结果说明，这不是少数任务拖累了平均。笔者对 Table 7 中干净与随机化两种设置取平均后统计：50 个任务里，Light-WAM 在 31 个任务上比 Fast-WAM 低 10 个百分点以上，其中 19 个低 20 个百分点以上；只有 Open Microwave 一个任务高于 Fast-WAM，另有 3 个任务双方都是 100%。下表列出差距最大的五个任务和 Open Microwave，数字为干净 / 随机化（Table 7）：
 
-- 相对较强：Adjust Bottle 为 100/100，Click Alarmclock 为 100/100，Grab Roller 为 100/98（clean/randomized）。
-- 明显较弱：Hanging Mug 为 25/17，Move Stapler Pad 为 26/34，Turn Switch 为 33/39，Place Cans Plasticbox 为 37/68。
-- Fast-WAM 在这些困难任务上的结果通常更高，例如 Hanging Mug 为 58/62、Move Stapler Pad 为 77/64、Turn Switch 为 61/59。
+| 任务 | Light-WAM | Fast-WAM | π0.5 |
+|---|---:|---:|---:|
+| Place Cans Plasticbox | 37 / 68 | 99 / 96 | 94 / 84 |
+| Blocks Ranking Size | 57 / 54 | 94 / 98 | 49 / 26 |
+| Move Stapler Pad | 26 / 34 | 77 / 64 | 56 / 42 |
+| Hanging Mug | 25 / 17 | 58 / 62 | 18 / 17 |
+| Place Dual Shoes | 53 / 51 | 94 / 88 | 75 / 75 |
+| Open Microwave | 76 / 59 | 62 / 45 | 34 / 77 |
 
-这些数值来自 Appendix Table 7，不代表每一类任务的系统性因果分析，但足以说明 Light-WAM 的失败不是均匀的小幅退化，而可能集中在需要精细接触、长时程协调或更强多任务记忆的任务上。
+我的判断：差距大的任务多需要精确对位或排序，例如把订书机放到垫子上、按尺寸排方块、把杯子挂上杯架。这与 4.3 节中均值池化的窄瓶颈或回归头的单峰假设相符，但现有数据区分不了这些解释，也排除不了骨干和冻结的影响。另外，同一策略在 Place Cans Plasticbox 上干净设置 37%、随机化设置 68%，相差 31 个百分点，说明单个任务的数字波动可能很大，逐任务比较只宜看整体趋势。
 
-### 训练效率：关键不是单一“小 backbone”
+**作者认为与证据显示的不同。** 作者把复杂多任务上的差距归结为“模型容量和大规模具身数据仍然重要”（§5）。但 Fast-WAM 同样没有用 EPT，具身数据解释不了与它之间的 15.5 个百分点；“容量”又与骨干版本、冻结、视频降采样和动作头这几处改动同时变化，论文没有在 RoboTwin 上做任何消融来区分它们。
 
-Table 3 在 4×H100、effective global batch size 64 上比较不同组件：
+作者用 Fig. 2 把 RoboTwin 成功率和推理成本画在一起，论证 Light-WAM 是效率与性能之间的折中。
 
-| 模型/变体 | Action head | Cache | Video DS | Loaded | Trainable | Mem./GPU | Steps/s |
-|---|---|:---:|:---:|---:|---:|---:|---:|
-| Fast-WAM | DiT | No | 1× | 6.73B | 6.02B | 70.7GiB | 0.49 |
-| Light-WAM | DiT | No | 1× | 2.28B | 0.73B | 58.9GiB | 0.43 |
-| Light-WAM* | StateFusion | No | 1× | 1.99B | 0.44B | 48.6GiB | 0.56 |
-| Light-WAM* | StateFusion | Yes | 1× | 1.99B | 0.44B | 48.2GiB | 0.86 |
-| **Light-WAM** | **StateFusion** | **Yes** | **2×** | **1.99B** | **0.44B** | **43.1GiB** | **2.08** |
+![Figure 2: RoboTwin efficiency-performance comparison](LightWAM_论文总结-assets/figure-2-efficiency-performance.png)
 
-最值得注意的是：只把 backbone 换成 compact Wan2.1 并不自动带来更快训练。Light-WAM 的 DiT、无 cache、1× downsample 变体只有 0.43 steps/s，甚至低于 Fast-WAM 的 0.49 steps/s。StateFusion、VAE latent cache 和 2× latent downsampling 依次把吞吐推到 0.56、0.86 和 2.08 steps/s。因此 4.25× throughput gain 是系统配方的结果，不能归因于参数量下降一个因素。
+**读图：** 横轴是整体推理延迟，在 500 ms 之后断开；纵轴是 RoboTwin 平均成功率；颜色表示峰值显存，圆点表示用了 EPT，方块表示没用。Light-WAM 是唯一落在 100 ms 以内的点。但图中只画了 WAM，没有 π0.5；按 Table 2 和 Table 4，π0.5 应位于约 76 ms、79.8% 处，延迟与 Light-WAM 相当，成功率更高。论文的表述也限定在“WAM 方法之中”（§4.3）。
 
-### 推理效率：动作分支成为主要部署接口
+真机上，作者在 IMETA Y1 双臂平台的三个任务上对比 Light-WAM 与 π0.5，两者用同样的 50 条示范训练（§4.7）。正文没有写出成功率，数字只出现在 Fig. 4 的柱状图中。
 
-Table 4 在单张 RTX 4090 48GB 上测量单次 action query，缓存 language context，包含 VAE encoding 和 policy forward，不包含 simulator/I/O：
+![Figure 4: real-world evaluation](LightWAM_论文总结-assets/figure-4-real-world.png)
 
-| 模型 | Prediction scope | Policy forward | Overall latency | Peak memory |
-|---|---|---:|---:|---:|
-| π0.5 | Action-only | — | 76ms* | >8GiB |
-| Fast-WAM | Action-only | 392.8ms | 404.62ms | 12.7GiB |
-| Motus | Video + action | 2130.7ms | 2148.68ms | 20.6GiB |
-| LingBot-VA | Video + action | 2990.1ms | 3214.14ms | 18.9GiB |
-| **Light-WAM** | **Action-only** | **58.6ms** | **72.03ms** | **4.1GiB** |
+**读图：** 左侧是机器人和任务物体，中间三张是任务画面：任务 1 把纸团扔进垃圾桶，任务 2 叠好碗再放进篮子，任务 3 双臂交接水瓶并放进篮子。右侧柱状图中，黄色是 π0.5，粉色是 Light-WAM：任务 1 为 80% 对 67%，任务 2 为 93% 对 87%，任务 3 为 60% 对 53%。Light-WAM 在三个任务上都低于 π0.5。
 
-Light-WAM 的 VAE encoding 为 12.7ms、visual branch 为 56.5ms、action branch 仅 2.1ms，整体为 72.03ms。π0.5 的 76ms 来自引用工作在 RTX 4090 上的报告，不是论文作者重新测量，因此只能作为近似参照。更稳妥的结论是：Light-WAM 在同一类硬件上达到接近 70ms 的 action-only latency，并显著低于表中的 WAM 推理开销。
+论文没有报告试验次数。六个百分比都与每个任务 15 次试验相符，例如 10/15≈67%；按 15 次计算，三个任务合并后是 35/45 对 31/45，Fisher 精确检验 p≈0.48，若每个任务 30 次则 p≈0.24（笔者计算）。所以这组数据最多支持“与 π0.5 没有显著差异”，而三个任务的方向一致地对 π0.5 有利。论文结论称真机实验显示了有利的性能—效率折中（§5）；但相对 π0.5，Light-WAM 的效率优势只剩显存一项，延迟基本相同（见 5.1 节）。
 
-## 消融与机制解释
+**说明了什么。** Light-WAM 是一个能工作的多任务策略：50 个双臂任务平均 76.4%，随机化设置下也没有额外掉点。但按论文自己的数据，在更难的设置上，它明显低于直接前作 Fast-WAM，也低于延迟相当的 π0.5。
 
-Table 5 在 LIBERO-Spatial 上评估默认配置：
+**没说明什么。** 15.5 个百分点的差距来自哪一处改动，没有实验回答；真机实验没有试验次数和方差，而且 π0.5 用了 EPT，两边的预训练条件不同。
 
-| 变体 | Latent DS | Adapter layers | Queries/layer | Success |
+### 5.4 C4：降采样的视频监督仍有收益吗
+
+整条主线的前提是：视频联合训练对动作有用，并且降采样之后仍然有用。要检验它，至少需要两个对照：一个去掉视频损失、其余不变，一个比较不同的视频分辨率。论文只做了后一个。
+
+Table 5 在 LIBERO-Spatial 上把视频监督从 2 倍降采样改回原分辨率，成功率从 98.2% 升到 99.0%。作者据此认为，更高分辨率的视频监督还能进一步提升策略，但原分辨率的训练代价高得多，所以默认使用 2 倍降采样（§4.5）。代价可以从 Table 3 读出：在都用 latent 缓存的条件下，不降采样时吞吐是 0.86 steps/s，降采样后是 2.08 steps/s。
+
+另一份证据是 Fig. 3 上半部分的未来视频预测。
+
+![Figure 3 (top): future-video predictions](LightWAM_论文总结-assets/figure-3-video-prediction.png)
+
+**读图：** 图中是两个 LIBERO 任务，每帧左右两半是两个相机视角。第一行是当前观测，第二行是之后 8、16、24、32 步的真实画面，第三行是视频分支的预测。预测比真实画面模糊，例如右侧任务中的摩卡壶几乎成了一团白色，但手臂的移动方向和物体的大致位置与真实画面一致（§4.6）。这说明视频损失确实在被优化，不能说明它帮助了动作；两个例子也是挑选出来的。
+
+我的判断：这两份证据都检验不了前提。0.8 个百分点出现在一个已接近满分的子集上，而且是单次运行；若按每个子集 500 回合估算，只相当于 491 对 495 个成功回合，在随机波动之内（Fisher 精确检验 p≈0.42，回合数为假设）。更根本的是，4.2 节指出动作分支只通过共享权重受视频损失影响，骨干又是冻结的；即使视频监督在 Fast-WAM 的结构里有效，也不能直接推出它在这种更间接的耦合下同样有效。所以“降采样的视频训练保留了表示收益”在本文中是继承来的假设，而不是被检验过的结论。
+
+### 5.5 C5：多层读取与 query 数量
+
+StateFusionActionExpert 有两个可调的设计：读骨干的哪几层，每层用多少个 query。Table 5 在 LIBERO-Spatial 上每次只改一项：
+
+| 变体 | 视频降采样 | adapter 所在层 | 每层 query | 成功率 |
 |---|:---:|---|---:|---:|
-| Light-WAM | 2× | {8, 16, 24} | 16 | 98.2 |
-| w/o downsample | 1× | {8, 16, 24} | 16 | 99.0 |
-| w/ 5 adapter layers | 2× | {4, 8, 16, 20, 24} | 16 | 98.0 |
-| w/ 8 learned queries | 2× | {8, 16, 24} | 8 | 95.4 |
+| Light-WAM（默认） | 2× | {8, 16, 24} | 16 | 98.2 |
+| 原分辨率视频监督 | 1× | {8, 16, 24} | 16 | 99.0 |
+| 5 层 adapter | 2× | {4, 8, 16, 20, 24} | 16 | 98.0 |
+| 8 个 query | 2× | {8, 16, 24} | 8 | 95.4 |
 
-可读出的机制是：
+query 从 16 个减到 8 个，成功率从 98.2% 降到 95.4%。作者的解释是，query 瓶颈需要足够的容量来保留操作相关的视觉信息（§4.5）。这是消融中唯一明显超出波动的结果：按每个子集 500 回合估算，是 491 对 477 个成功回合，Fisher 精确检验 p≈0.02（回合数为假设）。但 4.3 节已经指出，query 的输出会被平均成一个向量，减少 query 并不让瓶颈变窄，只是减少了被平均的注意力模式。所以更准确的说法是，动作头需要足够多样的池化方式，而不是更宽的瓶颈。论文只试了 8 和 16 两个值，也没有试过保留全部 query 输出、不做平均的版本。
 
-1. **下采样是明确的性能—成本折中**：1× 监督提高 0.8 个百分点，但训练代价显著更高，所以默认采用 2×。
-2. **更多 adapter 层没有明显收益**：5 层为 98.0%，略低于 3 层的 98.2%，稀疏多层接口已经足够。
-3. **query bottleneck 不能压得过窄**：16→8 造成 2.8 个百分点下降，说明动作解码需要保留一定的空间/物体关系信息。
-4. **当前观测分支不应机械地跟随视频分支下采样**：论文选择只压缩 future-video supervision，而保留 $z_{\mathrm{act}}$ 原分辨率；这与动作任务需要精细视觉细节的假设一致，但论文没有单独报告 action branch 下采样的对照。
+adapter 从 3 层加到 5 层，成功率从 98.2% 变为 98.0%；作者据此认为更多层没有明显收益，选了稀疏的三层（§4.5）。这个变体同时改变了 adapter 的数量和动作头读取的层，又没有只读一层的对照，所以“读多层比读一层好”没有定量证据。唯一的支持来自 Fig. 3 的下半部分。
 
-## 证据审计
+![Figure 3 (bottom): learned-query attention maps](LightWAM_论文总结-assets/figure-3-query-attention.png)
 
-| 论文主张 | 主要证据 | 能够支持的结论 | 仍不能证明的部分 |
+**读图：** 图中是两个 LIBERO 任务，上排是输入画面，下排是第 8、16、24 层的 query 注意力投回图像后的热力图。第 8 层和第 24 层集中在少数小区域，第 16 层则大面积铺开。作者认为三层分别强调被操作物体、夹爪和目标区域，提供了互补的视觉线索（§4.6）。从图中看，这种对应并不清晰；而且只有两个挑选的例子，没有干预实验。注意力图能说明模型在看哪里，不能说明这些线索被动作头用上了。
+
+最后，Table 3 中有一个使用 DiT 动作头的 Light-WAM 变体，但论文只报告了它的效率，没有报告成功率。因此，把迭代去噪换成一次回归在性能上付出了多少，也没有对照。
+
+**说明了什么。** query 的数量会影响成功率，这是 Table 5 中唯一明显的影响。
+
+**没说明什么。** 多层读取是否必要、回归头相对生成式动作头的性能代价，都没有证据；所有成功率消融都只在一个接近满分的子集上做了单次运行。
+
+### 5.6 证据索引
+
+| 主张 | 直接证据 | 对照 / 消融 | 判断 |
 |---|---|---|---|
-| WAM 的未来视频可以只在训练时使用 | Eq. 12、Algorithm 2、与 Fast-WAM 的路线对照 | Light-WAM 的推理确实不做 future-video rollout | 没有完整的“同模型去掉 video loss”对照，无法量化 video supervision 的独立因果收益 |
-| Light-WAM 显著更高效 | Table 3、Table 4 | 在指定硬件、batch、缓存和计时口径下，训练吞吐、显存和推理延迟明显下降 | 不同 backbone、VAE、实现优化、batch 策略和外部 π0.5 延迟引用会影响横向公平性 |
-| StateFusionActionExpert 是有效的动作接口 | Table 3 的 DiT→StateFusion、Table 5 的 query 消融、Figure 3 query maps | 直接动作头可降低参数/计算，query 数量对性能重要 | 没有充分隔离 StateFusion、action loss、adapter 和其他训练细节，不能把全部性能差异归因于 pooling |
-| 轻量模型能保持强 LIBERO 性能 | Table 1 | 0.44B trainable 参数取得 97.2% 平均成功率，无 EPT 方法中排名第一 | LIBERO 结果接近饱和，不能代表开放环境、长尾任务或鲁棒性 |
-| 轻量模型在复杂多任务中仍可用 | Table 2、Appendix Table 7 | 50-task RoboTwin 平均 76.4%，多数任务不是失效，但表现有明显长尾 | 与 Fast-WAM 有 15.5 个百分点差距；没有解释具体失败是容量、表示瓶颈还是训练配方造成 |
-| 真实机器人上具有部署价值 | Figure 4 | 三个双臂任务中展示了低延迟架构的可行性，且部分任务优于 π0.5 | 只有 3 个任务、每任务 50 demos；任务 3 反而低于 π0.5，缺少误差条、种子和统计显著性 |
-| 具有泛化/鲁棒性 | 论文明确承认未评估 LIBERO-Plus | 只能说在现有 benchmark 和少量真实任务上有效 | 不能从现有结果推断对视觉扰动、物体变化、视角变化或分布外任务的鲁棒性 |
+| C1 | 5.1 节；Table 3、4、6 | 逐项替换组件；分支计时 | 支持；是每步吞吐而非总训练成本，π0.5 延迟为引用数字 |
+| C2 | 5.2 节；Table 1 | 与 Fast-WAM 等方法的数字比较 | 支持；LIBERO 接近饱和，差异在波动之内 |
+| C3 | 5.3 节；Table 2、7，Fig. 2、4 | Fast-WAM、π0.5 | 部分支持；能用，但比 Fast-WAM 低 15.5 个百分点，真机三个任务都低于 π0.5 |
+| C4 | 5.4 节；Table 5，Fig. 3 上半部分 | 只有视频分辨率一项 | 未验证；没有去掉视频损失的对照 |
+| C5 | 5.5 节；Table 5，Fig. 3 下半部分 | query 数量、adapter 层数 | 部分支持；只有 query 数量有明显影响 |
 
-## 关键与非常规结果
+跨主张看，Light-WAM 与 Fast-WAM 之间同时改变了骨干版本、随之改变的预训练数据和 VAE、是否冻结、视频分辨率和动作头，训练预算也可能不同；论文没有说明对照方法的成功率是否重新评测。因此，效率上的差异被逐项拆开了，性能上的差异没有。
 
-### 1. 效率收益来自成本路径重构，而不是“参数更少”
+## 6. 局限与失败场景
 
-DiT、无 cache、1× latent 的 Light-WAM 仍只有 0.43 steps/s。真正把吞吐推到 2.08 steps/s 的是 StateFusion action decoder、VAE latent cache 和 future-video latent 的 2× downsampling 共同作用。工程上如果只替换 backbone，而保留在线 VAE 和高分辨率视频 co-training，可能得不到论文标题所暗示的效率。
+上面的证据边界，多数可以追溯到第 4 章中的几个构造性选择。下面逐条写出它们可能在什么场景下导致失败。
 
-### 2. 论文把 WAM 的训练价值和规划价值拆开了
+**回归式动作头 → 多峰示范被平均。** 动作头用 L2 回归输出确定的动作块（见 4.3 节）。我的判断：当同一画面下示范包含几种都可行的做法，例如双臂任务中先动哪只手、从哪一侧抓取，回归会输出它们的平均，表现为犹豫、抓空或卡在两种做法之间。真机任务各只有 50 条示范，这种差异无法靠数据量平均掉，问题可能比在仿真中更明显；Light-WAM 恰好在三个真机任务上都落后于用生成式动作头的 π0.5，但这组数据不足以证明二者有因果关系。
 
-Light-WAM 保留视频预测损失，是因为它把 future-video 当作表示学习的 temporal auxiliary task；但部署时完全不生成未来。这让它更像“带世界监督的直接策略”，而不是“通过 imagined future 做决策的 world-model planner”。这一区分决定了它的低延迟优势，也决定了它不能直接提供测试时规划、候选动作排序或显式未来状态查询。
+**均值池化的窄瓶颈 → 精细对位任务失败。** 每一层的稠密 token 最终被压成一个向量（见 4.3 节），物体之间的相对位置、夹爪与目标的细小偏差，都要挤进三个向量里。需要精确对位的任务受影响最大，5.3 节中差距最大的几个任务正属于这一类。场景更杂乱、物体更多或更小时，这个瓶颈会更紧（推断）。
 
-### 3. learned-query pooling 是有容量甜点区的瓶颈
+**单帧输入、没有历史 → 多阶段任务中判断不了进度。** 推理时动作分支只看当前帧（见 4.2 节、4.4 节），视频监督只在训练时把时序结构写进权重。在多阶段任务中，如果当前画面不足以判断已经做完了哪一步，例如叠三块积木时第二块是否已经放稳，策略只能从画面推断进度。LIBERO-Long 是 Light-WAM 四个子集中最低的，RoboTwin 的 Stack Blocks Three 上它为 65 / 67，Fast-WAM 为 95 / 97（Table 1、7）。论文没有交代 Fast-WAM 是否使用历史帧，所以这只是与假设相符的迹象。
 
-16 个 query 是默认值，压到 8 个后 LIBERO-Spatial 从 98.2% 降到 95.4%；相反，从 3 个 adapter 层增加到 5 个并没有提升。因此，信息压缩能力比简单增加中间读取点更敏感。Figure 3 中不同层关注不同区域，为多层融合提供了直观解释，但还没有定量证明每个 query 对应稳定的对象或动作语义。
+**视频监督只通过共享权重起作用 → WAM 的训练收益可能有名无实。** 视频损失影响动作的途径，基本只有 LoRA 和 adapter（见 4.2 节）。如果这种耦合太弱，Light-WAM 实际上接近“冻结的视频特征加回归头”；那么 WAM 相对 VLA 的独特价值，例如用不带动作标注的视频扩充训练，在这个结构里可能兑现不了。目前没有证据支持或否定这一点（见 5.4 节）。
 
-### 4. 平均成功率掩盖了复杂任务的尾部
+**latent 缓存 → 训练中难以做图像增广。** 训练读取预先缓存的 VAE latent（见 4.4 节）。我的判断：每次迭代看到的是同一份编码，无法像在线编码那样对图像做随机裁剪或颜色扰动；而作者恰恰把数据增广和面向鲁棒性的训练列为未来工作（§5）。要加增广，就得放弃一部分缓存带来的 1.54 倍提速，或者预先缓存多份增广后的 latent。
 
-LIBERO 的 97.2% 很强，但 RoboTwin 的 76.4% 明显低于 Fast-WAM 的 91.9%。Appendix Table 7 中 Hanging Mug、Move Stapler Pad、Turn Switch 等任务明显偏弱，而一些短动作或规则清晰的任务接近 100%。这说明“轻量化后仍能在 benchmark 平均分上工作”与“能够稳定处理复杂、多阶段、长尾操作”是两个不同命题。
+**只在既有 benchmark 上评测 → 鲁棒性与泛化没有证据。** 作者承认没有在 LIBERO-Plus 这类专门检验泛化和鲁棒性的 benchmark 上训练或测试（§5）。LIBERO 的高分来自训练任务上的评测；加上冻结骨干的适配容量有限（见 4.1 节），换相机视角、换物体或换背景时性能会怎样，目前无从判断。
 
-### 5. 真实世界结果不是单调领先
+## 7. 我的判断
 
-Light-WAM 在清理纸球任务上为 93% 对 67%，但在 handoff water bottle 任务上为 53% 对 60%。这与 RoboTwin 的长尾现象相呼应：低延迟和视觉预训练先验带来的是更好的效率—性能折中，不是对所有接触模式和双臂协调任务的普遍性能提升。
+综合来看，这是一篇工程取向的工作：效率收益真实，拆解清楚；但性能代价被轻描淡写，方法赖以成立的前提也没有被检验。
 
-## 假设、捷径与潜在失效
+**问题价值：中等偏高。** 让 WAM 能在单张消费级显卡上以 70 ms 级的延迟运行，是这条路线走向部署的必要一步。但本文的数据也显示，延迟相当的 π0.5 在 RoboTwin 和真机上的成功率数字都更高，所以这项工作的价值取决于 WAM 的训练信号本身是否值得保留；如果值得，Light-WAM 证明了它不必以几百毫秒的延迟为代价。
 
-- **未来视频可以下采样**：方法假设操作相关的运动和任务进度在 2× spatial latent 中仍可学习；Figure 3 也显示预测更平滑，说明细节确实被牺牲。
-- **16 个 query 足以表示动作所需信息**：如果物体、夹爪、目标和遮挡关系更复杂，固定 query bottleneck 可能成为信息损失点。
-- **冻结通用视频先验可以迁移到机器人**：Wan2.1 原始权重和 VAE 冻结，机器人域适配主要依靠 LoRA、少量 WAM adapter 和动作头；这在 LIBERO 上有效，但复杂 RoboTwin 任务仍表现出容量/数据瓶颈。
-- **单个当前观测足够进行动作 chunk 解码**：推理算法没有显式历史窗口或 test-time rollout，时间信息主要依赖训练得到的 backbone 表示；对需要观察隐状态、接触过程或历史消歧的任务可能不够。
-- **训练和评估的 VAE 计算口径不同**：训练使用 cached latent，评估包含 online VAE encoding。部署时还要把传感器预处理、语言编码、控制频率和 I/O 纳入端到端预算。
-- **视频预测质量与动作有效性并不等价**：预测帧平滑且捕捉主要运动，不代表其动力学、接触状态或 action-conditioned counterfactual 一定准确；论文没有验证这类物理一致性。
+**新颖性：主要在组合。** 冻结骨干加 LoRA 是常规的参数高效微调；用可学习 query 压缩 token 有 Set Transformer、BLIP-2 等前例；一次回归出整段动作块，OpenVLA-OFT 等 VLA 早已采用；训练时预测视频、推理时只出动作，来自 Fast-WAM。新的地方在于把它们组合进一个 WAM，并用 Table 3 和 Table 4 把每项改动的效率贡献拆开。对 query 输出取平均是一个少见的选择，论文没有讨论它的影响。
 
-## 实用性评估
+**技术正确性：结构自洽，耦合存疑。** 视频分支降采样、动作分支保留原分辨率，这一拆分是合理的。问题在于两条分支只通过共享的适配权重耦合，而骨干是冻结的；视频监督是否还在起作用，是全文最该回答却没有回答的问题（见 5.4 节）。
 
-### 适合的使用场景
+**实验充分性：效率证据强，性能证据弱。** 效率有逐项替换和分支计时。性能上，检验成功率的消融都在接近满分的 LIBERO-Spatial 上做，没有种子、方差和回合数，RoboTwin 上没有任何消融；真机结果只出现在柱状图里，三个任务都低于基线，正文结论却称这是有利的折中（见 5.3 节、5.6 节）。
 
-- 需要较低单次 action latency 和较小 GPU 显存的闭环 manipulation。
-- 希望保留 WAM 的 future-video temporal supervision，但部署时只运行 action-only policy。
-- 主要输入是 RGB、语言和 proprioception，任务规模中等，能接受复杂多任务上不如大 WAM。
+**工程性价比：取决于对比对象。** 相对 Fast-WAM，单次推理快 5.6 倍，显存约为 1/3，每步训练吞吐是 4.25 倍，代价是 RoboTwin 上低 15.5 个百分点。相对 π0.5，延迟持平，显存约为其一半，也不需要机器人预训练；成功率在 LIBERO 上相当，在 RoboTwin 和真机上更低。latent 缓存这类提速对任何 WAM 都适用，不应全算作本文架构的功劳。
 
-### 不应直接承诺的能力
+**可迁移性。** 最值得带走的是成本分析的方法：把延迟按分支拆开，把训练吞吐按改动逐项拆开，并意识到 VAE 的压缩率会让“小骨干”处理更多的 token。query 池化加回归头，也可以作为任何视频骨干策略的低延迟基线。
 
-- 测试时未来想象、模型预测控制、候选轨迹评估或 action planning。
-- 对视角、物体、背景和物理条件变化的鲁棒泛化。
-- 在多阶段双臂、精细接触和长尾任务上达到 Fast-WAM 或 embodied-pretrained 大模型的成功率。
+**最可能失败的场景**是需要精确对位的多阶段双臂任务，以及示范多峰的真机任务（见第 6 章）。
 
-### 复现时最容易遗漏的成本项
+**最关键的缺失实验**是在 RoboTwin 2.0 上，以 Light-WAM 为起点做一组单因素对照：去掉视频损失；把动作头换回 Table 3 中已有的 DiT 变体并报告成功率；解冻骨干，或换回 Wan2.2-5B。每组至少两个种子，并报告评测回合数。这组实验能同时回答两个问题：视频监督在这个结构里是否还有用，以及 15.5 个百分点的差距落在哪一处改动上。
 
-1. 只报告 0.44B trainable 参数是不够的：推理仍然加载约 1.99B 总参数。
-2. 训练吞吐的 2.08 steps/s 依赖 VAE latent cache 和 2× video latent downsampling。
-3. 72.03ms 已包含 VAE encoding，但不包含 simulator/I/O；论文中的语言 context 是 cached 的。
-4. 当前观测 action branch 保持原分辨率，不能把所有输入都按 future-video branch 的 2× 规则压缩。
+**最值得做的下一步**是保留一次前向的速度，同时找回表达多峰动作的能力。例如把回归头换成单步生成的动作头，或者不对 query 输出取平均、让动作头读取全部 query token，再看 RoboTwin 上差距最大的那批任务能否收回。
 
-## 相关笔记
+## 8. 与已有工作的联系
 
-- [[Robot/WAM/DreamZero_Technical_Report|DreamZero]]：同属 WAM 路线；DreamZero 更接近 video-action flow matching 与测试时视频—动作生成，Light-WAM 则把 future-video 退回训练期监督，并用直接动作头换取低延迟。
-- [[Robot/VLA/PI/Flex-Pi_论文总结|Flex-π]]：两者都讨论如何把 WAM 的视频监督与部署计算解耦；Flex-π 扩展到 RGB、pointmap、DINO 多流，Light-WAM 聚焦单一 RGB 流和 StateFusion 效率。
-- [[Robot/WAM/OA_WAM|OA-WAM]]：对照 object slot/address routing 的结构化世界状态；Light-WAM 使用 dense video tokens 加 learned-query bottleneck，不显式建模对象地址。
-- [[Robot/WAM/WLA_reading_notes|WLA]]：同样区分世界建模与 action-only inference，但 WLA 还加入语言子任务；Light-WAM 的辅助监督仅是 future video。
-- [[Video/Wan2.1技术报告|Wan2.1]]：Light-WAM 冻结并适配 Wan2.1-T2V-1.3B，将通用视频先验用作 WAM 的视觉 backbone。
-- [[Robot/WAM/WM-DAgger_论文阅读笔记|WM-DAgger]]：对照将 action-conditioned world model 用作离线 OOD recovery data 生成器的路线；Light-WAM 则主要把 future-video prediction 作为训练期监督。
+Light-WAM 处在“WAM 怎样降低推理成本”这个问题的一端：它完全去掉了推理时的生成。
 
-## 开放问题
+**与 Fast-WAM。** Fast-WAM 是本文的直接前作，库中暂无单独笔记。Light-WAM 继承了它“训练时预测视频、推理时只出动作”的结构和 RoboTwin 的多任务协议，改动的是骨干、视频分辨率和动作头（见第 3 章）。两者的对比是全文最重要的参照：效率上 Light-WAM 全面领先，性能上 LIBERO 持平，RoboTwin 落后 15.5 个百分点。
 
-1. 在完全相同的 backbone、数据和 action head 下，去掉 $\mathcal{L}_{\mathrm{video}}$ 后性能和样本效率如何？这是验证 WAM 监督独立价值的关键对照。
-2. 如果将 direct StateFusionActionExpert 与同参数量的 action flow/diffusion expert 严格匹配，性能、稳定性和延迟差异有多大？
-3. query 数量、query 的空间结构、adapter 层位置是否能按任务难度自适应，而不是固定为 16 与 $\{8,16,24\}$？
-4. 加入历史观测、触觉或显式状态估计后，能否改善 Hanging Mug、Turn Switch 等长尾任务，同时保持 72ms 级别延迟？
-5. 在 LIBERO-Plus、跨相机视角、未见物体和更大规模真实双臂任务上，Light-WAM 的效率优势是否仍值得其性能损失？
-6. 训练时 latent cache、评估时在线 VAE、以及实际控制循环中的 I/O 开销合并后，真实端到端频率是多少？
+**与 Wan2.1。** [[Video/Wan2.1技术报告|Wan2.1]] 提供了骨干和 VAE。Light-WAM 冻结它的 DiT，借文本交叉注意力的通道注入本体状态，并沿用它的 VAE。Wan2.1 笔记中 VAE 的 8×8 空间压缩，正是 4.2 节中小骨干反而处理更多 token 的原因。
 
-## 总结
+**与 DreamZero。** [[Robot/WAM/DreamZero_Technical_Report|DreamZero]] 在推理时仍然联合生成未来视频和动作，靠系统优化和 DreamZero-Flash 的单步动作去噪，在 GB200 上把 14B 模型的延迟降到约 150 ms。它与 Light-WAM 代表两种降延迟的思路：一种保留生成，把步数压到一步；另一种干脆放弃生成，改用回归。前者保住了生成式动作头表达多峰分布的能力，后者更快，也更省显存。
 
-Light-WAM 以一个清晰的系统观点重做 WAM：未来视频 prediction 是训练监督，不是必须在部署时执行的规划模块；视频 co-training 可以在低分辨率 latent 中完成，而当前动作观测保留原分辨率；多层 backbone states 可以经 learned-query pooling 压缩后由直接动作头一次性解码。论文在 LIBERO 上证明了很强的效率—性能折中，在 RoboTwin 和真实任务上则诚实地暴露出复杂多任务与长尾操作的代价。最准确的定位是：一个低成本、低延迟、带 WAM temporal supervision 的 direct robot policy，而不是一个完整的测试时世界模型规划器。
+**与 Flex-π。** [[Robot/VLA/PI/Flex-Pi_论文总结|Flex-π]] 同样提供只输出动作的推理模式，约 60 ms，但它的动作专家仍用 flow matching。Flex-π 笔记记录的证据有两面：在 50 任务的 RoboTwin 上，只输出动作与完整生成几乎持平；但在一组部署模式对照中，同一个 checkpoint 只输出动作时成功率为 40.2%，推理时生成未来视频后升到 60.4%。所以“测试时不需要生成视频”可能取决于任务和设置，Light-WAM 不能把它当作普遍成立的前提。
+
+**与 π0.5 和 Diffusion Policy。** [[Robot/VLA/PI/Pi_0.5综述|π0.5]] 用 flow matching 迭代生成动作，延迟却与 Light-WAM 相当，说明迭代本身不是慢的根源（见第 2 章）。[[Robot/VLA/Diffusion Policy 概述|Diffusion Policy]] 论证了生成式动作头对多峰示范的必要性；Light-WAM 回到回归，它在 RoboTwin 上的落后与这一代价相符，但没有被单独隔离出来（见第 6 章）。
+
+**与 WLA。** [[Robot/WAM/WLA_reading_notes|WLA]] 也用一组可学习 query 汇聚表示，但它的 64 个 meta-query 同时接受世界预测和动作两个损失的训练，得到一个共享的动态表征。Light-WAM 的 query 只接受动作损失，视频损失只能通过骨干的共享权重间接起作用（见 4.2 节）。两者对照，正好对应“世界建模与动作之间的耦合应该多紧”这个问题。
+
+**与 OA-WAM。** [[Robot/WAM/OA_WAM|OA-WAM]] 把场景组织成按对象寻址的 slot，让动作稳定地绑定到指令所指的物体上，目标是对布局和视角变化更鲁棒。Light-WAM 的 query 是不绑定对象的注意力探针，输出还被平均，没有这种对象级接口，它的鲁棒性也没有被测试（见第 6 章）。
+
+**与 WM-DAgger。** [[Robot/WAM/WM-DAgger_论文阅读笔记|WM-DAgger]] 代表视频世界模型的另一种用法：离线生成“偏离后再回来”的恢复轨迹，扩充模仿学习的数据。Light-WAM 改变的是表示，WM-DAgger 改变的是数据，两者在原理上可以叠加（推断）。

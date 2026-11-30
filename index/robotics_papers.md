@@ -62,7 +62,7 @@ Use this index for robotics foundation models, Vision-Language-Action models, Ph
 - [[Robot/WAM/ShadowDancer_论文总结|ShadowDancer 论文总结]]
   - Topic: shadow pairs、cross-shadow prediction、unified dynamics representation、latent action、block-causal video world model、action transfer、interactive rollout。
   - Importance: high
-  - Notes: 先看 shadow pairing 与 Table 3 消融，再看 z/s 职责分解、可识别性假设和真实世界适用边界。
+  - Notes: 先看 shadow pairing 与 Table 3 消融（配对与源视频输入大致各占一半增益），再看动作同时由 z 和源视频承载的证据、可识别性假设和真实世界适用边界。
 
 - [[Video/Cosmos3技术报告|Cosmos 3 技术报告]]
   - Topic: omnimodal world model、AR/DM MoT、action representation、forward/inverse dynamics、video-action policy、Physical AI 数据与跨域 action transfer。
@@ -82,22 +82,22 @@ Use this index for robotics foundation models, Vision-Language-Action models, Ph
 - [[Robot/VLA/PI/Flex-Pi_论文总结|Flex-π 论文总结]]
   - Topic: Flex-π, multi-stream world-action model, Wan-2.2 VAE, RGB/pointmap/DINO future prediction, cross-modality forcing, stream dropout, mixture-of-transformers, compute-flexible inference, and dexterous manipulation.
   - Importance: high
-  - Notes: Start here for multi-stream WAM training, optional 3D deployment inputs, action-only versus full-joint inference, and evidence for geometry/semantic auxiliary supervision.
+  - Notes: Start here for multi-stream WAM training, optional 3D deployment inputs, action-only versus full-joint inference, and evidence for geometry/semantic auxiliary supervision. LIBERO-Plus results follow the v3 evaluation fix (88.6% vs π0.5 85.7%); the real-robot gain from joint generation over action-only is not statistically clear.
 
 - [[Robot/WAM/LightWAM_论文总结|Light-WAM 论文总结]]
   - Topic: Light-WAM, efficient WAM, Wan2.1-T2V-1.3B, latent video co-training, LoRA, sparse WAM adapters, StateFusionActionExpert, learned-query pooling, action-only inference, and training/inference efficiency.
   - Importance: high
-  - Notes: Start here for separating training-time future-video supervision from inference-time direct action decoding, and for the cost contribution of latent caching, downsampling, and query bottlenecks.
+  - Notes: Start here for separating training-time future-video supervision from inference-time direct action decoding. Tables 3–4 show the speed-up comes mainly from the one-pass action head, latent caching, and downsampling rather than the smaller backbone; on the real robot it trails π0.5 on all three tasks.
 
 - [[Robot/WAM/ZeroWAM_论文总结|Zero-WAM 论文总结]]
   - Topic: Zero-WAM, in-context human video task specification, HumanGen, task-diverse video-action pretraining, causal video-action modeling, MoT, in-context future chunk prediction, shortcut suppression, and zero-shot cross-task generalization.
   - Importance: high
-  - Notes: Start here for human-video-conditioned task generalization, the distinction between task-level zero-shot and no-data claims, and evidence separating ICL, task-balanced data, and IFP contributions.
+  - Notes: Start here for human-video-conditioned task generalization and the distinction between task-level zero-shot and no-data claims. A text-only variant on the same pretraining already reaches 39.44%, so about three quarters of the gain over LingBot-VA appears without human video, and the video gain depends on IFP.
 
 - [[Robot/WAM/WM-DAgger_论文阅读笔记|WM-DAgger 论文阅读笔记]]
   - Topic: WM-DAgger, DAgger, OOD recovery data, action-conditioned world model, EAC-WM, Action2Image, corrective action synthesis, consistency-guided filtering, and few-shot imitation learning.
   - Importance: high
-  - Notes: Start here for using a world model as an offline DAgger data generator, especially the deviation/recovery construction, terminal-frame hallucination filtering, DMD comparison, and the boundary between synthetic data scaling and genuine physical understanding.
+  - Notes: Start here for using a world model as an offline DAgger data generator, especially the deviation/recovery construction and terminal-frame hallucination filtering. Ablations support the direction constraint and the filter, but do not show that the multi-frame world model beats single-frame generation (DMD).
 
 - [[Robot/WAM/SuperMimic_论文阅读笔记|SuperMimic 论文阅读笔记]]
   - Topic: SuperMimic, humanoid whole-body control, motion tracking, differentiable world model, BPTT, short-horizon actor-critic, SONIC comparison, PPO-WM, Unitree G1, and velocity goal encoder.

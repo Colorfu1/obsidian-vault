@@ -4,7 +4,7 @@ type: paper_note
 topic: world_action_model
 status: draft
 importance: high
-updated: 2026-08-27
+updated: 2026-11-30
 tags:
   - world-action-model
   - human-video
@@ -17,588 +17,377 @@ tags:
 
 # Zero-WAM：从人类视频上下文到开放任务泛化
 
+> **论文**：Zero-WAM: In-Context World-Action Modeling from Human Videos for Open-Ended Task Generalization（arXiv 2026）· [Paper](https://arxiv.org/abs/2608.26103) · [Project](https://robbyant-research.github.io/Zero-WAM/) · [Code](https://github.com/robbyant-research/Zero-WAM)
+> **作者**：Jiaming Zhou, Qihang Zhang, Gangwei Xu, Cunxin Fan, Yujie Zhao, Ruilin Wang, Yiming Luo, Shuai Yang, Xing Zhu, Yujun Shen, Junwei Liang, Yinghao Xu（Robbyant、HKUST (GZ)、HKUST）
+> **任务与设定**：以人类示范视频作为部署时的任务说明，让双臂操作策略执行没有机器人示范的新任务；仿真在 RoboTwin 2.0，真机为双臂 Franka；本笔记依据 arXiv v2
+> **阅读日期**：2026-11-30
+
 ## 精简版
 
 ### 一句话结论
 
-Zero-WAM 把未见任务泛化重新定义为“根据部署时的人类视频指定任务”，而不是直接从语言和机器人历史外推动作：它用自动生成的 HumanGen 人类—机器人 ICL 对、task-balanced robot video-action pretraining，以及抑制 shortcut 的 IFP 目标，训练一个先预测机器人未来视频、再由 inverse-dynamics action Transformer 解码动作的因果 WAM。方法有效，但“zero-shot”依赖一个已经由机器人轨迹生成的人类视频提示、较重的预训练和真实机器人上的 seen-task embodiment adaptation。
+Zero-WAM 让机器人看一段人类示范视频去做没练过的任务，靠从机器人轨迹合成的大规模人-机配对数据和一个逼模型读视频的训练目标；仿真未见任务的平均成功率从基线的 17% 提到 47%，但约四分之三的提升在不给视频时就已出现。
 
-### 核心方法
+### 来龙去脉
 
-1. 从 task-sampled robot trajectories 出发，用 VLM 解析任务、编辑首帧、生成 human video，再用 VLM 检查语义与物理合理性，构造 74.2K 对、覆盖 8.6K tasks 的 HumanGen。
-2. 用 task-balanced sampling 从 5 个公共机器人视频—动作数据源中重采样，得到每个 epoch 约 400K 条、覆盖 6K+ tasks 的 Task-diverse VA 数据。
-3. 将人类视频作为 robot history 前的 prefix memory；video Transformer 预测下一段 robot video，action Transformer 从预测的 robot video 做 inverse dynamics。
-4. IFP 让主视频表示同时预测多个有 stride 的更远 future chunks，且 IFP 分支不能直接读取 human video，从而迫使主分支真正编码 ICL 任务信息。
+**问题。** 通用操作机器人会不断遇到训练中没练过的任务。理想的情况是：不为新任务采集机器人数据，也不改模型参数，只在部署时告诉它要做什么，它就能做出来，就像大语言模型凭上下文中的说明完成新任务一样。
 
-### 关键结果
+**瓶颈。** 现有的视觉-语言-动作模型和视频-动作模型都用语言描述任务。语言说不清空间约束、中间状态和先后顺序，也不展示场景应当怎样变化，策略只能把文字硬套到从没见过的任务动态上；同一团队此前的视频-动作模型 LingBot-VA，在 RoboTwin 仿真的 7 个未见任务上平均成功率不到 20%。改用信息更丰富的人类示范视频，又缺少训练数据：现有带机器人动作的人-机配对都靠人工采集，最多只覆盖几百个任务。
 
-- RoboTwin 2.0 的 7 个 unseen tasks 上，Zero-WAM 平均成功率为 46.95±0.72%，相比 LingBot-VA 的 17.45±1.40% 高 29.50 个百分点；但最难的 Stack Blocks Three 只有 9.00±2.16%（Table 2, p.11）。
-- 在只使用 43 个 seen tasks、相同 Wan2.2 初始化的对照中，加入人类视频使平均成功率从 10.98% 提升到 36.36%（Figure 5, p.13）。
-- 去掉 IFP 后 7-task 平均从 46.95% 降至 28.55%，Stack Blocks Three 从 9% 降至 0%；把 task-balanced pretraining 改成 text-only 变体仍有 39.44%，说明数据分布本身也是重要因素（Figure 6, p.14）。
-- 真实 Franka 上，object-to-container、three-object sequential、two-table-leg insertion 的成功率分别为 53.3%、33.3%、16.7%；对比使用详细文字指令的 LingBot-VA 为 43.3%、10.0%、0%（Table 3, p.11）。
+**洞察。** 世界动作模型先预测机器人视角的未来视频，再从视频反推动作，所以人类视频只需说明“场景应当怎样变化”，不必提供机器人动作，可以直接充当上下文里的任务说明。配对数据也可以反过来造：从带动作的机器人轨迹出发生成一段语义相同的人类视频，配对规模就随机器人数据的任务覆盖增长，而不随人工拍摄增长。
 
-### 主要限制
+**做法。** 作者先按任务重采样公开机器人数据，避免预训练被少数任务的重复轨迹主导，再用视觉语言模型、图像编辑模型和视频生成模型把这些轨迹转换成人类操作视频，得到覆盖 8.6K 个任务的 74.2K 对样本。模型把人类视频作为视频分支的前缀，动作分支只从预测出的机器人视频反推动作。新的问题是，已见任务的下一段视频靠最近的机器人画面就能外推，模型可以不看人类视频；作者因此加了一个只在训练时使用的辅助目标，要求从当前表示预测更远的几段未来，并且不让辅助分支直接看人类视频，逼主干把视频中的任务信息编码进去。
 
-- 主结果同时改变了人类视频任务接口、预训练数据规模/分布和 IFP，Zero-WAM 与 baseline 的主表比较不能把 29.50 个百分点全部归因于某一个模块。
-- HumanGen 是由 VLM、图像编辑模型和视频生成模型自动合成的，论文未报告生成保留率、人工审计比例、跨生成器测试或合成视频伪影对性能的影响。
-- action Transformer 训练时看到 ground-truth next robot video，推理时看到 video Transformer 生成的结果，存在 teacher-forcing / exposure-bias 风险。
-- 评测只有 7 个 RoboTwin unseen tasks 和 3 个真实任务族，未覆盖动态、移动操作、开放环境鲁棒性或更长时程任务；真实对比还使用了不同的信息接口。
+**证据。** 在 RoboTwin 的 7 个未见任务上，完整方案平均成功率 46.95%，LingBot-VA 为 17.45%（Table 2）。不做大规模预训练、只用 43 个已见任务训练时，把任务说明从语言换成人类视频，平均成功率从 10.98% 升到 36.36%（Fig. 5）。作者把关键归于人类视频这一任务接口，把任务均衡的数据称为工程基础；但在同一套预训练上，不看视频的纯文本变体已达 39.44%，去掉辅助目标的视频版只有 28.55%（Fig. 6）。也就是说，主表近 30 个百分点的差距中约四分之三在不给视频时就已出现，视频的净增益约 7.5 个百分点，而且离不开那个辅助目标。
+
+**边界。** 仿真中的人类视频提示，是用同一条生成流水线从这 7 个任务自己的机器人示范转换来的；真机只测了已训练任务族里的新物体、新顺序和新插孔，并且用同族的人-机配对做过后训练。因此，用一段在别处实拍的人类视频去指定一个真正的新任务，效果如何还没有证据；需要新技能的长时程任务也仍是短板，三方块堆叠只有 9%。
+
+![Figure 1: Zero-WAM overview](ZeroWAM_论文总结-assets/figure-1-overview.png)
+
+整体结构：任务说明可以是语言或人类视频，视频模型预测下一段机器人视频，动作模型据此解码动作，读图说明见第 3 章。
 
 ### Takeaway
 
-人类视频在这里不是要被模仿的动作轨迹，而是一个跨 embodiment 的视觉任务说明；真正让它生效的是“主视频表示必须把这段说明转成未来 robot video”，而 IFP 正是用来阻止模型只靠语言和机器人历史走捷径的训练约束。Zero-WAM 的贡献更像数据构造 + 任务接口 + 训练目标的联合方案，而不是一个单独的新型 action head。
+> 给策略一个信息更丰富的任务接口，并不保证它会用：只要训练任务能靠历史和语言外推，模型就会绕开上下文，需要一个只有读懂上下文才能降低的训练目标。评估这类接口时，要在同一套预训练上与纯文本版本对比，否则数据带来的提升会被算到接口头上。
 
 ---
 
-## 论文信息
+## 1. 背景与问题
 
-- **论文**：Zero-WAM: In-Context World-Action Modeling from Human Videos for Open-Ended Task Generalization
-- **作者**：Jiaming Zhou、Qihang Zhang、Gangwei Xu、Cunxin Fan、Yujie Zhao、Ruilin Wang、Yiming Luo、Shuai Yang、Xing Zhu、Yujun Shen、Junwei Liang、Yinghao Xu
-- **机构**：Robbyant、HKUST (GZ)、HKUST
-- **版本**：arXiv:2608.26103v1，2026-08-26
-- **项目页**：https://robbyant-research.github.io/Zero-WAM/
-- **基础模型**：Wan2.2-TI2V-5B
-- **评测**：RoboTwin 2.0 unseen-task simulation、双臂 Franka real-world manipulation
-- **阅读日期**：2026-08-27
+跨任务零样本泛化（zero-shot cross-task generalization）是这样一个设定：策略要执行一个训练中从未以机器人示范形式出现过的操作任务，部署时既不能为它采集机器人数据，也不能更新参数，只能依靠部署时给出的任务说明（§1、§6.1）。它比视觉泛化更难。视觉泛化是在已见任务周围更换场景或物体外观，任务本身的动力学已经练过；跨任务泛化则要求模型从任务说明和当前观测中，推断出一种没练过的“任务应当如何展开”（§6.1）。
 
-## 一句话 Verdict
+作者借用大语言模型的上下文学习（in-context learning，ICL）来看待这个问题。大语言模型不改参数，只凭输入中的说明或示例就能完成新任务；类比到机器人上，泛化就变成了“怎样在上下文里把新任务说清楚”（§1）。本文给出的上下文，是一段人完成该任务的示范视频。
 
-**论文事实：** Zero-WAM 让一个因果 video-action policy 在推理时接收 human video 作为 task specification，并在不为未见任务更新参数的情况下执行对应的 robot actions；它在 7 个 RoboTwin unseen tasks 上取得 46.95% 平均成功率。
+本文的模型属于世界动作模型（world action model，WAM）。WAM 根据任务说明和当前观测，同时预测未来的视觉状态和机器人可执行的动作（§6.2）。作者认为这条路线适合跨任务泛化：已有工作表明，只要未来视频预测得对，就能从中准确解码出动作，于是“为新任务生成动作”的难题被转化为“为新任务生成视频”（§6.1）。
 
-**分析判断：** 论文最有价值的地方不是把 human video 接到模型里，而是识别出 ICL 模型会忽略视频的 shortcut，并用 IFP 直接约束中间 robot-video representation；不过最终收益仍由合成数据、task balancing、预训练和人类视频接口共同贡献。
-
-## 关键图表
-
-### Figure 1：多形式任务指令进入统一 video-action policy
-
-![Figure 1：Zero-WAM 总体架构](ZeroWAM_论文总结-assets/figure-1-overview.png)
-
-**读图：** 左侧是 task-diverse robot data 与 paired human-robot data，中间是共享的 autoregressive Video Model 和 Action Model，底部的 task instruction 可以是语言或 human video，右侧展示 multi-object、long-horizon、fine-grained 和 simulation 场景。模型的输出不是单纯动作，还包括未来 robot video。
-
-**证据边界：** 这是总体数据流示意图；它说明 human video 是任务条件、action 依赖 robot-domain video，但不能证明视频提示、数据平衡或 IFP 各自带来的性能增益。
-
-### Figure 2：HumanGen 的数据构造链
-
-![Figure 2：数据构造与人类视频生成](ZeroWAM_论文总结-assets/figure-2-human-video-generation.png)
-
-**读图：** 上半部分把 Task-diverse VA、外部/内部 pre-train ICL、Simulation ICL 和 Real-world ICL 分开；下半部分展示从 task-sampled robot video 开始，经 VLM 解析、首帧编辑、视频生成和语义/物理评分，最后与原 robot trajectory 配对。
-
-**证据边界：** 图支持“人类视频不是人工逐任务采集，而是从机器人轨迹自动合成”的数据流程；它没有给出合成视频的通过率、人工质量基准或生成成本，因此不能仅凭图判断 HumanGen 的质量和可复现性。
-
-### Figure 4：真实世界中的任务说明与机器人执行
-
-![Figure 4：真实世界 human-video 指令与机器人 rollout](ZeroWAM_论文总结-assets/figure-4-real-world-qualitative.png)
-
-**读图：** 四组示例覆盖复杂场景 pick-and-place、长时程多物体操作、双桌腿精细插入，以及未见的灯泡插入。每组上方是 human video instruction，下方是机器人 rollout，重点不是动作像不像人，而是机器人是否遵循视频指定的目标、顺序和插入位置。
-
-**证据边界：** 这是定性展示，不能替代 Table 3 的成功率；样例是挑选出来的成功或代表性 rollout，也不能说明未见配置上的总体失败率。
-
-### Figure 5：人类视频本身提供了额外任务信息
-
-![Figure 5：ICL human video ablation](ZeroWAM_论文总结-assets/figure-5-icl-ablation.png)
-
-**读图：** 在只使用 43 个 seen RoboTwin tasks 的小规模训练中，WAN-Action 只用文字，LingBot-VA 使用其 robot pretraining 加文字，Zero-WAM w/o pretrain 使用相同 Wan2.2 初始化但加入 human video。Zero-WAM w/o pretrain 的平均值达到 36%，高于 WAN-Action 的 11% 和 LingBot-VA 的 17%；Stack Blocks Three 三者都为 0%。
-
-**证据边界：** 这是较强的 ICL 对照，说明 human video 能提供超出 text-only 的任务信息；但它只覆盖 43 个 seen tasks，且使用生成的人类视频，不能直接推断真实人类视频或更开放任务上的收益。
-
-### Figure 6：task-balanced data 与 IFP 的两项消融
-
-![Figure 6：task-balanced pretraining 与 IFP 消融](ZeroWAM_论文总结-assets/figure-6-ifp-data-ablation.png)
-
-**读图：** 左侧比较 LingBot-VA 与屏蔽 human video 条件的 text-only Zero-WAM，右侧比较完整 Zero-WAM 与去掉 IFP 的版本。左侧显示 task-balanced robot pretraining 本身能把平均成功率推到约 39%；右侧显示 IFP 使平均值从 28.55% 提升到 46.95%，并把 Stack Blocks Three 从 0% 拉到 9%。
-
-**证据边界：** 右侧 IFP 对照直接支持 anti-shortcut 目标的有效性；左侧仍混合了预训练语料、训练 recipe 和模型初始化差异，不能把 21.99 个百分点完全解释为“只因为 task-level sampling”。
-
-## Problem and Baseline
-
-### 问题：未见任务不是简单的视觉变化
-
-Zero-shot cross-task generalization 要求机器人执行训练时从未见过的 manipulation task，而不是只在已知任务上更换物体颜色、背景或相机。对一个未见任务，语言往往难以完整描述：
-
-- 物体之间的空间约束；
-- 多个中间状态和操作顺序；
-- 场景应如何随时间变化；
-- 精细插入、接触和双臂协作的目标对应关系。
-
-Human video 可以直接展示这些 visual state changes 和 temporal evolution，但它没有机器人可执行的 action。论文因此把它定位为 task specification，而不是 motion imitation：人类和机器人可以拥有不同的 embodiment、视角、背景和物体实例，模型需要迁移 task semantics，而不是复制人手轨迹。
-
-### 标准 WAM baseline
-
-论文沿用 LingBot-VA 系列的 causal video-action modeling。轨迹被切成时间对齐的 video chunk 和 action chunk：
+具体的建模框架来自 LingBot-VA，它是同一团队此前提出的因果视频-动作模型（§3.1）。一条机器人轨迹被切成若干块（chunk），第 $i$ 块包含一段多视角机器人视频 $x^i$ 和与之时间对齐的动作 $a^i$。在每个控制步，模型根据任务条件 $c$ 和历史，自回归地预测下一块视频和动作，并把联合分布拆成先视频、后动作两步（Eq. 3–4）：
 
 $$
-\tau=\{(x_i,a_i)\}_{i=1}^{N}.
+p_\theta\big(x^{i+1},a^{i+1}\mid x^{\le i},a^{\le i},c\big)=p^{\mathrm{vid}}_\theta\big(x^{i+1}\mid x^{\le i},a^{\le i},c\big)\cdot p^{\mathrm{act}}_\theta\big(a^{i+1}\mid x^{\le i},a^{\le i},x^{i+1},c\big)
 $$
 
-给定历史、动作和任务条件，模型预测下一个 robot video/action chunk：
+第二个因子相当于逆动力学模型（inverse dynamics model）：已知历史和下一段画面，反推是什么动作造成了这一变化。训练时，模型拿到真实的历史前缀，只监督下一块的预测，这种做法称为 teacher forcing（§3.1）。
 
-$$
-p_{\theta}(x_{i+1},a_{i+1}\mid x_{\leq i},a_{\leq i},c).
-$$
+两个因子都用流匹配（flow matching）训练。流匹配在干净样本 $x_0$ 与高斯噪声 $\epsilon$ 之间做线性插值 $x_t=(1-t)x_0+t\epsilon$，让网络在每个插值点预测速度 $v^\star=\epsilon-x_0$；生成时从噪声出发，沿学到的速度场积分回 $t=0$（Eq. 1–2）。视频和动作各自在自己的空间里这样训练（Eq. 15–18）。
 
-该联合分布被拆成：
+网络采用混合 Transformer（Mixture-of-Transformers，MoT）结构。视频 Transformer 和动作 Transformer 各有自己的 QKV 投影、前馈层和输出头，但两种 token 排在同一个序列里，通过共享的注意力交互；动作 token 排在未来视频 token 之后，所以解码动作时能看到预测出的未来视频（§3.1）。和 LingBot-VA 一样，Zero-WAM 由双向的图/文生视频模型 Wan-2.2-TI2V-5B 改造为因果结构：视频 Transformer 有 30 层、隐藏维度 3072，动作 Transformer 从视频分支初始化，语言指令由 T5 编码器编码（§3.1、§4.1）。
 
-$$
-p_{\theta}^{\mathrm{vid}}(x_{i+1}\mid x_{\leq i},a_{\leq i},c)\cdot p_{\theta}^{\mathrm{act}}(a_{i+1}\mid x_{\leq i},a_{\leq i},x_{i+1},c).
-$$
+主评测在 RoboTwin 2.0 仿真中进行。RoboTwin 2.0 有 50 个双臂操作任务，每个任务 50 条机器人轨迹；作者按任务划分，43 个任务用于后训练，另外 7 个留作未见任务，它们的机器人示范不出现在训练中（§4.2）。7 个未见任务是 place object on scale、stamp seal、open microwave、move stapler to pad、place bread in basket、place empty cup 和 stack blocks three，涵盖未见物体或容器的抓放、铰接物体操作和长时程操作（Fig. 3）。评测使用 RoboTwin 2.0 的 clean 设定，即不启用该基准所强调的域随机化；每个未见任务在每个随机种子下跑 100 次闭环 rollout，共 3 个种子，报告成功率的均值和标准差（§4.2）。其中 stamp seal 和 move stapler to pad 的成功判据被作者调整过，对所有方法统一使用（§4.2 脚注 1）。真机评测在双臂 Franka 上做三个任务族，见 5.5 节。
 
-video branch 先预测未来 robot video，action branch 再把未来视觉状态映射成可执行动作，后者相当于 inverse dynamics。Zero-WAM 的确切改动是：
+主要对照有两个（§4.2）。LingBot-VA 在作者使用的同一组公开机器人数据上做过视频-动作预训练，评测时取其公开的预训练权重，在 43 个已见任务上后训练，以语言作为任务说明。WAN-Action 从 Wan-2.2-TI2V-5B 初始化，采用同样的 MoT 因果框架，只在 43 个已见任务上用语言训练，代表“只有通用视频先验、没有机器人预训练”的起点。
 
-1. 在任务条件中加入人类视频 prefix；
-2. 用 HumanGen 和 Task-diverse VA 扩充并重平衡训练数据；
-3. 用 IFP 强迫视频主干将 human video 的任务信息写入当前 robot-video representation。
+## 2. 现有方法为什么不够
 
-### “zero-shot”的协议边界
+最强且公平的对照是 LingBot-VA：骨干的构造方式、因果视频-动作结构和公开预训练数据的来源都与 Zero-WAM 相同，任务接口只有语言。它在 7 个未见任务上的平均成功率不到 20%（Table 2，详见 5.1 节）。作者把问题归到任务接口上：语言常常说不全一个操作任务，空间约束、中间状态和时间顺序都难以用文字表达，而且再详细的描述也不提供“场景应当怎样变化”的视觉证据（§1）。面对没练过的任务，策略还得把这些文字落实到从没见过的任务动态上（§3.2）。
 
-在模型部署时，Zero-WAM 不为未见任务进行 parameter update；但这不等于整个实验没有机器人数据：
+这不是视频-动作模型独有的问题。视觉-语言-动作模型（vision-language-action model，VLA）直接把图像和语言映射为动作，是扩展语言条件操作策略的常用框架（§6.1）。AGNOSTOS 专门在跨任务零样本设定下评测了代表性的 VLA，发现它们普遍失效；它的补救办法是在测试时给出一条未见任务的机器人轨迹作为上下文参考，但这等于要求为每个新任务先采一条机器人示范（§6.1）。另一类做法是测试时训练：WAM-TTT 根据部署时的人类视频更新一个冻结 WAM 的轻量记忆，RoboTTT 用快速权重把长执行历史压进策略状态（§6.2）。它们都能执行新任务，但都要在测试时做适配。
 
-- 模拟中的 7 个 unseen task 不作为 robot demonstrations 用于 post-training，但它们对应的 robot trajectories 被用来生成 human video prompt。模型在测试时看的是 human video，不直接看到这些 robot actions。
-- 真实 Franka 评测前，论文使用 seen-task robot demonstrations 适配真实机器人运动学；未见的是评估配置或组合，而不是整个 embodiment 从未适配。
+人类示范视频是更自然的任务说明：它直接展示目标状态变化和时间顺序，比机器人示范容易获得，也不绑定测试时的机器人形态（§2.2）。以人类视频为提示的策略早已有之，例如 BC-Z 和 Vid2Robot（§6.3）。卡住它们的是训练数据。要学会“看人类视频、做机器人动作”，需要大量语义对应、而且机器人一侧带可执行动作的人-机配对，而现有的任务级配对数据集都靠人工采集，任务数最多几百个，例如 BC-Z 100 个、RH20T 147 个、EgoScale 344 个（Table 1）。任务覆盖越大，人工采集的成本就越难承受；网上的大规模人类视频虽然覆盖广，却没有对齐的机器人数据（§2.2、§6.3）。
 
-所以更精确的说法是：**无未见任务的机器人动作示范、无部署时参数更新，但有由机器人轨迹生成或配对的人类视频任务说明，以及 seen-task embodiment adaptation。**
+机器人预训练数据本身也有类似的问题。公开数据集的轨迹很多，但不少是同一任务的重复遥操作；按原始分布训练，预训练会被少数任务的冗余轨迹主导，数据中已有的任务多样性没有被充分利用（§2.1）。对跨任务泛化来说，要紧的是覆盖了多少种任务动态，而不是轨迹条数（§2）。
 
-## Method
+所以，单纯加大语言条件模型的规模，或者按原始分布堆更多轨迹，解决不了“新任务说不清”和“任务覆盖不够”这两件事。作者的出发点是：把人类视频变成任务接口，并找到一种不依赖人工采集的方法，大规模地造出带机器人动作的人-机配对。
 
-### 总体数据流
+## 3. 核心洞察与整体思路
 
-训练和推理的核心顺序可以简化为：
+作者的洞察有两层。第一层是接口：如果模型学会从上下文读出任务，新任务只需要换一段上下文（§1）。人类视频适合充当这段上下文，因为它展示的正是语言缺少的东西：物体的状态怎样变化，以什么顺序变化。
 
-| 步骤 | 输入 | 输出 | 作用 |
-|---|---|---|---|
-| 任务条件 | human video $h$ 或语言 $\ell$ | prefix/context | 指定目标任务 |
-| 视频历史 | robot video chunks $x_{\leq i}$ 与 actions $a_{\leq i}$ | $\hat{x}_{i+1}$ | 预测下一段 robot visual state |
-| 动作解码 | robot history、预测的 $\hat{x}_{i+1}$、语言 | $\hat{a}_{i+1}$ | 由未来视觉状态恢复动作 |
-| IFP（训练期） | 当前 robot-video representation | 多个更远 future chunks | 让主分支编码长时程任务变化 |
+人类视频没有机器人动作，这在直接输出动作的策略里是个障碍，在 WAM 里却不是。WAM 先预测机器人视角的未来视频，再用逆动力学从视频反推动作；人类视频只需要告诉视频分支“场景应当怎样变化”，机器人怎样用自己的身体做到，交给逆动力学和从机器人数据中学到的动力学（§1、§3.2）。因此模型要学的是任务层面的对应，而不是照搬人手的动作。
 
-Human video 只直接进入 video Transformer。action Transformer 不直接 cross-attend human video，而是读取已经被 human video 影响的 predicted robot video。这是一条刻意设计的语义传递路径，也构成了方法最容易失败的瓶颈。
+第二层是数据：配对不必从人类一侧采集，可以从机器人一侧生成。从带动作标注的机器人轨迹出发，用生成模型合成一段语义相同的人类操作视频，配对的机器人一侧天然带有可执行动作，配对的数量和任务覆盖也随机器人数据增长，而不随人工拍摄增长（§2.2）。
 
-### Flow matching 预备知识
+相对 LingBot-VA，Zero-WAM 保留了骨干、因果分块、流匹配和逆动力学式的动作解码，只改了三处（§3）。第一，任务条件多了人类视频这一路，而且只接入视频分支。第二，预训练数据换成按任务重采样的公开数据，再加上生成的人-机配对。第三，训练时增加一个辅助目标，推理时移除。前两处直接来自上面两层洞察；第三处要解决的，是把视频接进来之后才暴露的新问题。
 
-对视频 latent 或 action chunk，论文使用相同的 flow-matching 形式。给定干净样本 $x_0$、高斯噪声 $\epsilon$ 和 flow time $t$：
+下图是整体数据流。读图时关注两点：语言和人类视频走同一个任务指令入口；动作模块接在预测出的视频之后。
 
-$$
-x_t=(1-t)x_0+t\epsilon,\qquad v_t^{\star}=\epsilon-x_0.
-$$
+![Figure 1: Zero-WAM overview](ZeroWAM_论文总结-assets/figure-1-overview.png)
 
-模型学习速度场：
+**读图：** 左侧是两类训练数据，即按任务均衡的机器人数据和人-机配对数据。中间是模型：视频模型根据当前观测 $o_t$ 和任务条件 C 自回归地预测下一段观测 $o_{t+1}$，动作模型再据此输出动作 $A_t$；底部的“多形式任务指令”可以是经语言模型编码的文字，也可以是一段人类示范视频。右侧是评测场景，包括多物体、长时程、精细操作和 RoboTwin 仿真。这是结构示意图，不能说明各部分各自贡献多少。
 
-$$
-\mathcal{L}_{\mathrm{fm}}=\mathbb{E}_{x_0,\epsilon,t}\left[\left\|v_{\theta}(x_t,t,c)-v_t^{\star}\right\|_2^2\right].
-$$
+第 4 章按数据流展开，每一节回答上一节留下的问题：4.1 节讲预训练数据怎样覆盖更多任务；4.2 节讲怎样为这些任务造出人类视频；4.3 节讲人类视频怎样进入模型，以及动作为什么不直接看它；4.4 节讲怎样防止模型不看人类视频；4.5 节汇总训练与推理流程。
 
-视频分支和 action 分支分别在各自的 latent/action space 中执行 flow matching；推理时从噪声沿速度场积分得到未来 robot video 或 action chunk。
+## 4. 方法：每一步为什么这样设计
 
-### Causal MoT 与人类视频 prefix
+### 4.1 Task-diverse VA：让预训练看到更多任务，而不是更多重复
 
-Zero-WAM 从 Wan2.2-TI2V-5B 转换而来。video Transformer 和 action Transformer 各自有 QKV projections、FFNs 和 output heads，但 video/action representations 被放在同一 token sequence 中，通过共享 attention layers 交互。action chunk 放在 future video representation 后面，使 action branch 可以读取未来视频，符合上述 factorization。
+跨任务泛化首先要求预训练覆盖足够多的任务动态（第 2 章）。作者从 LingBot-VA 使用的五个公开机器人视频-动作数据集出发，即 AgiBot、InternData-A1、Open-X-Embodiment、RoboCOIN 和 RoboMIND，把每个数据集重新划分成任务（§2.1）。一个任务由“操作动作加操作对象”定义；任务标签优先取自数据集的元数据，元数据不够时从轨迹中解析。然后从每个任务中最多采样一定数量的轨迹，上限按各数据集的任务内多样性调整。这样每个训练 epoch 覆盖 6,000 多个任务、约 40 万条轨迹，作者称之为 Task-diverse VA（§2.1）。
 
-对于 HumanGen sample，human video $h$ 被放在 robot trajectory 前：
+这一步改变的是任务分布，而不是数据总量：重复的遥操作轨迹被截掉，罕见任务的相对权重随之上升。它还有第二个用途。同样按任务采样出来的轨迹，正是下一节生成人类视频的源数据，这保证生成的配对也覆盖足够多的任务（§1）。代价是任务划分依赖元数据和自动解析的质量，“动作加对象”的粒度也决定了哪些轨迹被当成重复；论文没有给出划分的准确率，也没有给出各数据集的采样上限。
 
-$$
-C_{\mathrm{vid},i}=\operatorname{concat}(h,x_{\leq i},a_{\leq i},\ell).
-$$
+### 4.2 HumanGen：从机器人轨迹生成配对的人类视频
 
-video Transformer 可以读取 $h$ 并预测下一段 robot video。动作条件则保持为：
+4.1 节得到的轨迹有动作、有语言，却没有人类视频。要让模型学会跟随人类视频，每条训练轨迹都需要一段语义相同的人类视频。作者用一条自动流水线，把按任务采样的机器人视频转换成人类操作视频，步骤如下（§2.2）：
 
-$$
-C_{\mathrm{act},i}=[x_{\leq i},a_{\leq i},x_{i+1},\ell].
-$$
+1. 视觉语言模型（VLM）分析机器人视频，提取任务名、物体的初始状态、状态变化和最终状态，并写出一条图像编辑提示。所用的 VLM 是 Gemini 3.1 Pro 或 Qwen3.6-Plus。
+2. 图像编辑模型（Nano Banana 2 或 Qwen-Image-2.0）按这条提示，把机器人视频的首帧改写成人手操作场景的初始画面。
+3. VLM 根据改写后的首帧和提取出的状态变化，写出视频生成提示，描述人手应怎样操作物体；视频生成模型（Wan 2.7 或 Kling AI 3.0）据此合成人类操作视频。
+4. VLM 从任务语义是否保持、物理上是否合理两方面给生成视频打分，合格的视频与原机器人轨迹配成一对。
 
-训练时 $x_{i+1}$ 是 ground-truth next robot video；推理时换成 video Transformer 生成的 $\hat{x}_{i+1}$。因此 action Transformer 不直接读 human video，任务语义必须先经过 video branch 转译到 robot domain。
+下图上半部分是训练数据的构成，下半部分是这条流水线。
 
-### RoPE offset：区分 human 与 robot visual latent
+![Figure 2: data construction and human video generation](ZeroWAM_论文总结-assets/figure-2-human-video-generation.png)
 
-human video 和 multi-view robot video 使用同一个 Wan VAE 编码，处在相同的视觉 latent space。为避免两种视频在同一序列中发生位置混淆，论文保留 robot latent 的坐标，并把 human latent 沿 height 轴平移：
+**读图：** 下半部分先从左往右、再从右往左读：按任务采样机器人视频，VLM 解析任务并写编辑提示，编辑首帧得到人类场景，VLM 写视频生成提示，生成人类视频，最后由 VLM 评分并与原轨迹配对。评分框标出了通过条件：语义分必须是 5 分，物理分 3 分即可通过，正文没有写明这一点。上半部分中，Pre-train ICL（external）的人类画面换了场景和人物；从示例看，Simulation ICL 的人类画面保留了机器人首帧的物体布局。
 
-$$
-\operatorname{pos}_{\mathrm{robot}}(q,y,x)=(q,y,x).
-$$
+这条流水线成立的关键在于方向。配对从机器人一侧出发，机器人轨迹原样保留，每对样本天然带有可执行动作；人类一侧只需要在语义上对得上。作者还在图像编辑提示中有意加入背景、视角、环境风格、物体实例和摆放位置的变化，同时保持任务语义不变（§2.2）。理由是：人类视频与机器人画面在外观上差得越多，模型就越不能直接照搬视频中的画面和动作，只能学习任务层面的对应，从而对外观各异的提示更鲁棒（§2.3、§3.2）。
 
-$$
-\operatorname{pos}_{\mathrm{human}}(q,y,x)=(q,y+\Delta H,x),\qquad \Delta H>H_{\mathrm{mv}}.
-$$
+生成的配对合称 HumanGen，四个子集合计 74,187 对，覆盖约 8.6K 个任务（§2.3）：
 
-实现中 $\Delta H=32$。这是一个轻量的 modality/segment separation 机制，但它依赖 positional layout 足以让模型区分 human prefix 和 robot history；论文没有单独测试不同 offset 或更复杂的 modality embedding。
-
-### In-Context Future Chunk Prediction（IFP）
-
-#### 为什么需要 IFP
-
-在 teacher-forcing 训练中，下一段 robot video 常常可以仅根据最近的 robot history 和 language 推断，尤其是训练中反复出现的 seen tasks。这样模型可以得到不错的 next-chunk loss，却不真正使用 human video；到了 unseen task，恰恰失去最重要的 task specification。
-
-IFP 让模型从当前 robot-video representation 同时预测多个带 temporal stride 的 future chunks。设 stride 为 $s$、预测数量为 $K$，第 $k$ 个目标位于更远的 chunk index：
-
-$$
-j_k=(i+1)+1+(k-1)s.
-$$
-
-Zero-WAM 默认 $K=4$、$s=2$，future-video loss weights 为：
-
-$$
-(w_1,w_2,w_3,w_4)=(0.5,0.25,0.15,0.15).
-$$
-
-#### IFP 如何迫使主分支使用 human video
-
-主 video Transformer 在预测当前 $x_{i+1}$ 时，收集多个 intermediate layers 的 hidden representations，将它们拼接并通过轻量 MLP 得到：
-
-$$
-\phi_{i+1}=P_{\mathrm{fuse}}\left(\operatorname{Concat}(\{r_{i+1}^{m}\}_{m=1}^{M})\right).
-$$
-
-每个 IFP module $G_k$ 从 $\phi_{i+1}$、robot history、actions 和 language 预测一个更远的 future video chunk。关键约束是：**IFP module 不能直接读取 human video $h$。**
-
-这样，IFP 未来目标中包含的 task evolution 只能通过主 video Transformer 与 $h$ 交互后写入 $\phi_{i+1}$。如果 IFP 直接读取 $h$，它可以自己完成 human-video-conditioned future prediction，而被部署时移除的 IFP 分支不会反过来训练主 representation。
-
-IFP 的多个 future chunks 是并行预测的，不在训练期相互依赖，因此它主要约束表示中的长时程信息，而不是证明模型能稳定执行同样长度的 autoregressive rollout。
-
-### 训练目标
-
-对普通 Task-diverse VA sample，条件是语言 $c=\ell$：
-
-$$
-\mathcal{L}_{\mathrm{VA}}=\mathbb{E}\left[\mathcal{L}_{i+1}^{\mathrm{fm}}(\ell)+\lambda_a\mathcal{L}_{i+1}^{a}(\ell)\right].
-$$
-
-对 HumanGen sample，条件是 $c=\{h,\ell\}$，并加入 IFP；动作损失仍标为语言条件，因为 action Transformer 不直接读取 $h$：
-
-$$
-\mathcal{L}_{\mathrm{ICL}}=\mathbb{E}\left[\mathcal{L}_{i+1}^{\mathrm{fm}}(c)+\lambda_a\mathcal{L}_{i+1}^{a}(\ell)+\lambda_{\mathrm{ifp}}\mathcal{L}_{\mathrm{ifp}}\right].
-$$
-
-论文的设计逻辑是：human video 影响 video prediction，video prediction 再影响 inverse dynamics action prediction；IFP 让这条链路不得不携带任务演化信息。
-
-## Data Curation
-
-### Task-diverse VA：先修正机器人数据分布
-
-Zero-WAM 使用与 LingBot-VA 相同的五个公共机器人视频—动作来源：
-
-- AgiBot；
-- InternData-A1；
-- Open-X-Embodiment；
-- RoboCOIN；
-- RoboMIND。
-
-论文认为原始数据中的 trajectory 数量会被少数重复 teleoperation tasks 主导，于是按“manipulation action + object”重分区任务。任务标签优先来自 metadata，不足时从 trajectory 解析；每个 task 只采样有上限的 trajectories，上限根据源数据的 intra-task diversity 调整。
-
-最终每个训练 epoch 采样 6,000+ tasks 和约 400K robot trajectories。这个操作改变的是 task distribution，不是简单地增加原始样本数。
-
-### HumanGen 组成
-
-| 子集 | 人类—机器人 ICL 对 | 任务覆盖 | 作用 |
+| 子集 | 配对数 | 任务数 | 来源与用途 |
 |---|---:|---:|---|
-| Pre-train ICL（External） | 41,188 | 5,062 tasks，来自 5 个公共数据源 | 跨 embodiment、视角、背景、物体和摆放变化 |
-| Pre-train ICL（In-house） | 30,247 | 3,522 tasks | 覆盖 bimanual Franka、Galaxea R1 Pro 等内部数据 |
-| Simulation ICL | 2,500 | 50 RoboTwin tasks，每 task 50 对 | 43 个 seen tasks post-training，7 个 unseen tasks 评测 |
-| Real-world ICL | 252 | 3 个真实任务族 | 在真实 Franka 上做 seen-task kinematics adaptation |
-| **合计** | **74,187，约 74.2K** | **约 8.6K tasks** | 统一的 human-video task specification 数据 |
+| Pre-train ICL（External） | 41,188 | 5,062 | 来自上述五个公开数据集，涉及 45 种以上机器人形态；刻意加大人-机外观差异，平衡第一与第三人称视角；用于预训练 |
+| Pre-train ICL（In-house） | 30,247 | 3,522 | 来自内部数据，如双臂 Franka 和 Galaxea R1 Pro；减少第三人称视角和场景变化，外观更对齐；用于预训练 |
+| Simulation ICL | 2,500 | 50 | RoboTwin 每个任务 50 对；43 个已见任务的 2,150 对用于后训练，7 个未见任务的视频用作测试提示 |
+| Real-world ICL | 252 | 3 个任务族 | 在评测用的双臂 Franka 上采集；用于后训练，使模型适应真机运动学 |
 
-External subset 覆盖超过 45 个 robot embodiments。Simulation ICL 的 7 个 unseen task 是：
+两个预训练子集的外观对齐程度不同，Table 1 把这称为对齐程度的多样性；论文没有比较两种对齐程度各自的作用。与已有的配对数据集相比，HumanGen 是唯一自动生成、多来源的一个，任务数高出一个数量级以上（Table 1）。
 
-- place object on scale；
-- stamp seal；
-- open microwave；
-- move stapler to pad；
-- place bread in basket；
-- place empty cup；
-- stack blocks three。
+这一设计也带来代价和隐含假设。第一，配对的质量完全由 VLM 打分把关，论文没有报告生成视频的通过率、人工抽检结果、打分的一致性或生成成本。第二，它假设生成的视频保留了与任务相关的全部信息，物体身份、目标关系和操作顺序都没有被生成模型改动。第三，测试时的人类视频提示同样出自这条流水线，与训练提示属于同一分布。这些假设在什么情况下会失效，见第 6 章。
 
-它们覆盖 unseen object/container、articulated-object manipulation、bimanual manipulation 和 long-horizon manipulation。
+### 4.3 人类视频只进入视频分支
 
-### 自动人类视频生成流程
+有了配对数据，接下来要决定人类视频怎样进入模型。人类视频要影响的是“接下来场景应当怎样变化”，也就是视频分支的预测。训练时，作者把人类视频 $h$ 的 token 放在机器人轨迹之前作为前缀记忆，并用 teacher forcing 的注意力掩码组织人类视频块、机器人视频块和动作块（§3.2）。在第 $i$ 块，视频 Transformer 根据下面的上下文预测下一块机器人视频（Eq. 5–6）：
 
-对每条 sampled robot video：
+$$
+C^{\mathrm{vid},i}=\big[\,[h,x^{\le i}],a^{\le i},\ell\big],\qquad p^{\mathrm{vid}}_\theta\big(x^{i+1}\mid C^{\mathrm{vid},i}\big)
+$$
 
-1. 用 Gemini 3.1 Pro 或 Qwen3.6-Plus 提取 task name、初始 object states、状态变化和最终状态；
-2. 生成 image-editing prompt，把 robot video 首帧转成 human manipulation scene，并注入背景、视角、环境风格、物体实例和摆放变化；
-3. 用 Nano Banana 2 或 Qwen-Image-2.0 编辑首帧；
-4. 再让 VLM 根据首帧和对象状态生成 human video prompt；
-5. 用 Wan 2.7 或 Kling AI 3.0 合成 human manipulation video；
-6. 用 VLM 分别打 semantic preservation 和 physical plausibility 分数，5 为 perfect、3 为 acceptable、1 为 bad，只保留合格视频；
-7. 将 human video 与原 robot trajectory 配对，保留可执行 action annotation。
+其中 $\ell$ 是语言指令。Task-diverse VA 的样本只有语言条件；HumanGen 的样本以 $\{h,\ell\}$ 为条件（§3.1）。
 
-这条 pipeline 解决了人工逐任务采集 human-robot pair 的规模问题，但把成本和风险转移到多模型生成、VLM judge 和数据筛选上。论文没有给出每个阶段的失败率、审核一致性、API/生成成本或合成视频与真实人类视频的 cross-generator robustness。
+动作 Transformer 不直接看人类视频，它的条件与普通的机器人视频-动作训练相同（Eq. 7–8）：
 
-### 数据混合与训练配置
+$$
+C^{\mathrm{act},i}=\big[x^{\le i},a^{\le i},x^{i+1},\ell\big],\qquad p^{\mathrm{act}}_\theta\big(a^{i+1}\mid C^{\mathrm{act},i}\big)
+$$
 
-- 预训练时 Task-diverse VA : HumanGen 的采样比例为 1:5；
-- 非 ICL sample 以 0.1 概率 drop language；
-- ICL sample 以 0.1 概率 drop human-video latent，并把 language dropout 从 Wan2.2 默认的 0.1 提高到 0.4，降低模型对语言的依赖；
-- robot video chunk size 在 1–4 之间随机采样；
-- 每张 GPU 将不同 token length 的样本 pack 到一个 sequence，用 attention mask 隔离样本，最大 token length 控制在 160K；
-- 预训练总成本为 15,360 GPU hours；
-- RoboTwin post-training 使用 64 GPUs、4,000 steps，Task-diverse VA : HumanGen : RoboTwin 的采样比例为 2:10:3。
+作者的理由是：人类视频携带的任务语义，已经被吸收进预测出的下一块机器人视频，动作解码因此退化为标准的逆动力学（§3.2）。这样动作分支从头到尾只处理机器人域的画面，不需要学习人手与机器人动作之间的映射。
 
-其中 0.1 的 human-video dropout 是有意保留 language-only 能力的 regularization；但 ICL 推理模式会关闭 language instruction，因此模型既要能依赖 human video，又不能只记住一种固定条件组合。
+这个设计引入了一个隐含假设：动作需要的全部任务信息，都能经由预测出的机器人视频传给动作分支。训练时，动作条件中的 $x^{i+1}$ 是真实的下一块视频；推理时，它换成视频分支自己生成的结果（§3.2）。因此，无论是人类视频理解错了，还是生成的视频有伪影，误差都会直接传给逆动力学，而动作分支在训练中从没见过这类误差。论文没有比较以真实视频和以生成视频作为动作条件时的差距；这一假设的后果见第 6 章。
 
-## Model and Inference
+同一个序列里有两种视频，模型还需要分清哪段是人类示范、哪段是机器人自己的历史。两者都由 Wan-2.2 的变分自编码器（VAE）压缩成隐变量，处在同一个隐空间（§3.2）。作者用旋转位置编码（rotary position embedding，RoPE）的坐标来区分：机器人视频保留原坐标，人类视频的高度坐标整体平移 $\Delta_H$，并要求 $\Delta_H$ 大于多视角机器人画面的总高度 $H_{\mathrm{mv}}$（Eq. 9–10）；实现中 $\Delta_H=32$（§4.1）。我的理解是，这相当于把人类视频放到机器人画面“下方”一块不重叠的虚拟画布上，避免两种视频在相同位置上得到相同的位置编码。论文没有对这个偏移做消融。
 
-### Backbone instantiation
+### 4.4 IFP：防止模型绕开人类视频
 
-Zero-WAM 从 Wan2.2-TI2V-5B 构建：
+到这里，模型有了读人类视频的通道，但有通道不等于会用。问题出在 teacher forcing 本身。在已见任务上训练时，下一块机器人视频往往只要把最近的机器人画面外推一小段就能预测出来，例如手臂正朝某个物体移动，下一块多半是继续靠近（§3.3）。语言指令又已经点明了任务。于是模型不读人类视频也能把损失降下来，训练信号几乎不要求它利用视频。到了未见任务，语言本就说不清，论文在测试时还会关掉语言（见 4.5 节），任务只能从视频中读出，模型却没学会读。作者把这称为捷径（shortcut）（§1、§3.3）。
 
-- video Transformer hidden dimension：$d_v=3072$；
-- video Transformer：30 layers；
-- action Transformer hidden dimension：$d_a=3072$，参数从 video branch 初始化；
-- robot video 与 human video：使用 Wan2.2 VAE；
-- language：使用 T5；
-- RoPE：human video height-axis offset 为 $\Delta H=32$。
+作者的对策是在训练中加一个辅助目标，称为上下文未来块预测（in-context future chunk prediction，IFP）。它的灵感来自同一团队的 Next Forcing，那项工作让因果世界模型一次预测多个未来块（§3.3）。IFP 要求模型除了预测下一块 $x^{i+1}$，还要从当前表示出发，预测更远的 $K$ 块未来视频。第 $k$ 个目标块的下标为（Eq. 11）
 
-这不是从零设计的轻量模型，而是把通用 image/video-to-video backbone 转换成 causal video-action policy。论文没有在正文中给出完整推理 latency、显存或总参数效率表，因此 Zero-WAM 的主要证据集中在泛化和消融，而不是部署效率。
+$$
+j_k=(i+1)+1+(k-1)s,\qquad k=1,\dots,K
+$$
 
-### 两种推理模式
+本文取 $K=4$、步长 $s=2$，即预测第 $i+2$、$i+4$、$i+6$、$i+8$ 块，损失权重依次为 0.5、0.25、0.15、0.15（§4.1）。远期的画面无法靠外推最近几帧得到，它取决于任务接下来要做什么，因此预测它需要任务信息。
 
-#### Language-only
+具体做法是：主视频 Transformer 处理加噪的当前块时，从 $M$ 个中间层取出隐藏表示，拼接后用一个轻量 MLP 投影回单层宽度，得到 $\phi^{i+1}$（Eq. 12）。每个远期目标配一个 IFP 模块 $G_k$，结构与视频分支的一层 Transformer 相同，从最后一层初始化；$G_k$ 以 $\phi^{i+1}$、干净的机器人视频与动作历史以及语言为条件，用流匹配去噪第 $j_k$ 块（Eq. 13–14）。四个远期块并行预测，彼此没有时间依赖，这样只提高预测难度，不在训练中引入自回归展开（§3.3）。
 
-- 条件为 language instruction $c=\ell$；
-- video CFG scale 为 5；
-- 不使用 human video。
+关键的约束是 IFP 模块看不到人类视频 $h$。它们获得任务信息的唯一途径是 $\phi^{i+1}$，而 $\phi^{i+1}$ 是主干与人类视频交互之后产生的表示。如果让 IFP 直接读 $h$，辅助分支自己就能学成一个“看视频预测未来”的预测器，主干的表示不必改变；而 IFP 在推理时会被移除，部署的策略便一无所获（§3.3）。只让 IFP 读 $\phi^{i+1}$，远期预测的损失就只能通过改善主干表示来降低，也就是逼主干把视频中的任务演化编码进当前表示。
 
-#### Human-video ICL
+这个设计依赖一个隐含假设：远期未来无法只凭机器人历史和语言预测。可是 IFP 模块本身也读语言，而在已见任务上，语言往往足以确定接下来要做什么。与之配合的是一项训练设置：对带人类视频的样本，语言指令的丢弃概率从 Wan-2.2 默认的 0.1 提高到 0.4，以降低模型对语言的依赖（§4.1）。我的判断：只有在语言被丢掉时，远期预测才真正需要人类视频，因此 IFP 的反捷径效果很可能部分依赖这项 dropout；论文没有单独消融它。
 
-- human video 编码一次，并作为 prefix memory cache；
-- 条件为 $c=\{h,\ell\}$，但论文实现中关闭 language instruction，语言是 optional；
-- ICL CFG scale 为 5；
-- action CFG scale 为 1.0。
+IFP 的代价只在训练端，即四个额外的 Transformer 层、一个投影 MLP 和更多的去噪目标；推理时整个模块被移除，不增加部署开销（§3.4）。
 
-两种模式的 inference chunk size 都固定为 2。每个控制循环先生成下一段 robot video，再由 action Transformer 生成与之对齐的 executable action chunk。
+### 4.5 训练与推理流程汇总
 
-### 训练—推理不一致
+把 4.1–4.4 节合在一起，两类数据使用不同的损失。Task-diverse VA 的样本只以语言为条件，损失是下一块视频和动作的流匹配损失之和；HumanGen 的样本把视频损失的条件换成 $\{h,\ell\}$，并加上 IFP 损失；动作损失始终只以语言为条件，因为动作分支不看 $h$（Eq. 19–20）：
 
-训练时 action Transformer 条件中的 $x_{i+1}$ 是 ground-truth future robot video；推理时则是 video Transformer 生成的 future video。这个分解便于把 action 解码成 inverse dynamics，但也产生两层潜在误差：
+$$
+\mathcal L_{\mathrm{VA}}=\mathbb E\big[\mathcal L^{i+1}_{\mathrm{fm}}(\ell)+\lambda_a\mathcal L^{i+1}_{a}(\ell)\big],\qquad
+\mathcal L_{\mathrm{ICL}}=\mathbb E\big[\mathcal L^{i+1}_{\mathrm{fm}}(\{h,\ell\})+\lambda_a\mathcal L^{i+1}_{a}(\ell)+\lambda_{\mathrm{ifp}}\mathcal L_{\mathrm{ifp}}\big]
+$$
 
-1. human video 的语义可能没有完全写入 predicted robot video；
-2. 即使语义正确，生成视频中的视觉或动力学误差也会传给 action Transformer。
+论文没有给出 $\lambda_a$ 和 $\lambda_{\mathrm{ifp}}$ 的取值。
 
-论文没有报告 teacher-forced future video 与 generated future video 分别作为 action 条件时的误差，也没有给 action branch 一个不依赖生成视频的对照。因此，Zero-WAM 的 action success 既检验了 ICL 任务理解，也检验了 video-to-action chain 的鲁棒性。
+推理时 IFP 被移除，模型有两种模式（§3.4、§4.1）。语言模式只以语言为条件；ICL 模式以人类视频为条件，论文的实验中同时关闭语言。
 
-## 实验结果
+两种模式都用到无分类器引导（classifier-free guidance，CFG）。它在训练时以一定概率丢掉某个条件，让同一个网络既能做有条件预测，也能做无条件预测；推理时把预测从无条件结果朝有条件结果的方向外推，外推倍数称为引导强度。训练时人类视频以 0.1 的概率被丢掉，我的理解是，这既保留了模型不看视频的能力，也是推理时对人类视频做 CFG 的前提。ICL 模式下对人类视频的引导强度取 5（§4.1），它会在推理时放大视频对预测的影响，本身也是一种对抗“不看视频”的手段；论文没有报告其他引导强度下的结果。
 
-### RoboTwin 2.0：7 个 unseen tasks
+```text
+预训练（15,360 GPU 时；AdamW，峰值学习率 1e-4，权重衰减 0.01）
+  数据：Task-diverse VA : HumanGen = 1 : 5（按采样权重，不按原始数据量）
+  VA 样本：条件 = 语言（丢弃率 0.1）；损失 = 视频流匹配 + 动作流匹配
+  HumanGen 样本：条件 = 人类视频前缀 h（丢弃率 0.1）+ 语言（丢弃率 0.4）
+                 损失 = 视频流匹配 + 动作流匹配（动作分支不看 h）+ IFP（K=4，s=2）
+  机器人视频块长度：在 1–4 之间随机采样
+RoboTwin 后训练（64 张 GPU，4,000 步）
+  数据：Task-diverse VA : HumanGen : RoboTwin = 2 : 10 : 3
+推理（IFP 已移除；块长度固定为 2）
+  语言模式：条件 = 语言；视频 CFG = 5
+  ICL 模式：人类视频只编码一次，缓存为前缀；关闭语言；人类视频 CFG = 5
+  两种模式都先生成下一块机器人视频，再解码对齐的动作块；动作 CFG = 1.0
+```
 
-#### 评测协议
+部署时保留完整的视频分支和动作分支，每个控制步都要先生成一块未来视频（§3.4）。按 CFG 的常规实现，ICL 模式每一步还要分别做有条件和无条件的预测。论文没有报告推理延迟、显存或控制频率。
 
-- RoboTwin 2.0 共 50 个 bimanual manipulation tasks，每 task 50 条 robot trajectories；
-- 43 tasks 用于 post-training，7 tasks 按 task-level split 留作 unseen evaluation；
-- 每个 seed、每个 unseen task 运行 100 个 closed-loop rollouts；
-- 使用 3 个 random seeds，报告 mean ± standard deviation；
-- stamp seal 和 move stapler to pad 使用为 cross-task generalization 调整过的 success criteria，所有方法统一使用。
+## 5. 实验：主张是否成立
 
-#### 主结果
+主线要成立，需要以下主张为真：
 
-| Unseen task | WAN-Action | LingBot-VA | Zero-WAM |
+- **C1：** 完整的 Zero-WAM 在未见任务上明显优于以语言为条件的视频-动作基线。这是主线的总体结论。
+- **C2：** 人类视频提供了语言之外的任务信息。它检验第 3 章的接口洞察。
+- **C3：** IFP 让模型真正用上了人类视频。它检验 4.4 节的捷径诊断和对策。
+- **C4：** 按任务均衡的大规模预训练本身就能提升跨任务迁移。它检验 4.1、4.2 节的数据设计。
+- **C5：** 在真机上，模型能跟随人类视频完成未见的任务配置。这是主线向真实部署的延伸。
+
+阅读下面的结果前要知道：主结果报告 3 个评测种子的均值和标准差，而所有消融图（Fig. 5、Fig. 6）都只给单个数值，没有误差条。
+
+### 5.1 C1：完整方案在未见任务上明显优于语言条件的基线
+
+这个主张由主表直接检验：三种方法都在 43 个已见任务上后训练，在 7 个未见任务上评测；WAN-Action 和 LingBot-VA 以语言为任务说明，Zero-WAM 在 ICL 模式下只看人类视频（§4.2）。下表转写自 Table 2，单位为成功率（%）。
+
+| 未见任务 | WAN-Action | LingBot-VA | Zero-WAM |
 |---|---:|---:|---:|
-| Place object on scale | 3.00±2.16 | 6.17±4.87 | **24.67±2.05** |
-| Stamp seal | 7.33±1.25 | 3.67±2.49 | **47.00±4.55** |
-| Open microwave | 2.26±1.60 | 29.33±10.66 | **59.00±2.83** |
-| Move stapler to pad | 10.67±1.70 | 23.33±8.22 | **69.14±2.93** |
-| Place bread in basket | 15.26±2.55 | 17.33±6.18 | **35.00±3.74** |
-| Place empty cup | 38.33±2.05 | 42.33±7.85 | **84.87±0.18** |
-| Stack blocks three | 0.00±0.00 | 0.00±0.00 | **9.00±2.16** |
-| **Average** | **10.98±1.07** | **17.45±1.40** | **46.95±0.72** |
+| place object on scale | 3.00±2.16 | 6.17±4.87 | 24.67±2.05 |
+| stamp seal | 7.33±1.25 | 3.67±2.49 | 47.00±4.55 |
+| open microwave | 2.26±1.60 | 29.33±10.66 | 59.00±2.83 |
+| move stapler to pad | 10.67±1.70 | 23.33±8.22 | 69.14±2.93 |
+| place bread in basket | 15.26±2.55 | 17.33±6.18 | 35.00±3.74 |
+| place empty cup | 38.33±2.05 | 42.33±7.85 | 84.87±0.18 |
+| stack blocks three | 0.00±0.00 | 0.00±0.00 | 9.00±2.16 |
+| 平均 | 10.98±1.07 | 17.45±1.40 | 46.95±0.72 |
 
-Zero-WAM 在 7 个任务上都超过两个 baseline，平均比 LingBot-VA 高 29.50 个百分点、比 WAN-Action 高 35.97 个百分点。它在 open microwave、stamp seal、move stapler to pad 等任务上的增益较大，说明 human video 能帮助模型指定 articulated-object 或目标迁移过程。
+Zero-WAM 在 7 个任务上全部领先，平均比 LingBot-VA 高 29.50 个百分点，比 WAN-Action 高 35.97 个百分点；最难的三方块堆叠只有它拿到了非零成功率（§4.2）。作者把三者看成递进的对照：WAN-Action 只有通用视频先验，LingBot-VA 多了机器人视频-动作预训练，Zero-WAM 又多了任务均衡的数据和人-机配对（§4.2）。
 
-但性能不是“开放任务已经解决”：Stack Blocks Three 只有 9%，Place object on scale 为 24.67%，Place bread in basket 为 35%。Zero-WAM 更像把“几乎无法从文字和 seen-task history 泛化”推进到了“可以从视觉任务说明中获得可执行线索”，而不是已经具备可靠的长时程任务规划。
+**说明了什么。** 在同一骨干和同一评测协议下，完整方案把未见任务的平均成功率提高到 LingBot-VA 的约 2.7 倍，而且提升遍及每个任务，不是由某一个容易的任务带出来的。每个任务有 300 次 rollout，这样的差距远大于评测噪声。
 
-### Baseline 条件与归因问题
+**没说明什么。** 第一，Zero-WAM 与 LingBot-VA 之间同时变了三件事：任务接口、预训练数据和 IFP，主表无法说明各占多少，拆分见 5.2–5.4 节。第二，测试时给 Zero-WAM 的人类视频，是用 4.2 节的流水线从这 7 个任务自己的 RoboTwin 轨迹转换来的（§4.2）；论文没有说明每次 rollout 用哪一段视频作提示，也没有说明提示中的物体摆放是否与测试场景一致。如果一致，视频传递的就不只是“做什么任务”，还有“东西在哪里”。第三，3 个种子是评测种子，反映的是评测随机性，而不是重新训练的方差。
 
-主表的三者在 pre-training 和 task interface 上不完全相同：
+### 5.2 C2：人类视频提供了语言之外的任务信息
 
-- **WAN-Action**：同样从 Wan2.2-TI2V-5B 初始化，采用相同 MoT causal video-action framework，但只在 43 个 seen RoboTwin tasks 上训练；
-- **LingBot-VA**：使用 released robotic video-action pretraining checkpoint，再在相同 seen tasks 上 post-train，推理给 detailed text；
-- **Zero-WAM**：在 Task-diverse VA + HumanGen 上预训练，再使用 RoboTwin post-training，推理给 generated human video。
+主表的差距中有多少来自任务接口本身？作者用一组不做大规模预训练的对照来回答，所有变体都只用 43 个已见任务的数据训练（§4.4）。WAN-Action 从 Wan-2.2 初始化，只用语言；LingBot-VA 保留机器人视频-动作预训练，也只用语言；Zero-WAM w/o pretrain 从同样的 Wan-2.2 权重初始化，以人类视频作为任务说明。这里的“w/o pretrain”指没有 Zero-WAM 自己的大规模预训练，模型仍从 Wan-2.2 的通用视频权重出发。前两者的数字与 Table 2 相同。
 
-因此主结果支持“完整 Zero-WAM recipe 更强”，但不能单独分离：
+![Figure 5: effect of in-context human video prompts](ZeroWAM_论文总结-assets/figure-5-icl-ablation.png)
 
-- human video ICL 的信息增益；
-- task-balanced robot pretraining；
-- 74.2K HumanGen 的人类视频规模；
-- IFP 目标；
-- 与 baseline 不同的任务条件模态。
+**读图：** 每组三根柱子依次是 WAN-Action、LingBot-VA 和 Zero-WAM w/o pretrain，最右一组是 7 个任务的平均。柱顶数字取整到个位，没有误差条。比较的关键是蓝柱和绿柱：两者的初始化和机器人数据相同，只差任务说明的形式。
 
-Figure 5 和 Figure 6 的消融比主表更接近机制证据。
+结果是：看人类视频的变体平均成功率 36.36%，只看语言的 WAN-Action 为 10.98%，做过机器人预训练的 LingBot-VA 为 17.45%（§4.4）。提升最大的是 move stapler to pad、stamp seal 和 place object on scale 这几个抓放和搬运任务，看视频的变体分别为 74%、53% 和 22%，WAN-Action 只有 11%、7% 和 3%。这些任务的物体或目标没见过，视频直接展示了“拿哪个、放到哪”。
 
-### 真实世界：未见配置而非未适配 embodiment
+**说明了什么。** 在相同初始化和相同机器人数据下，只把任务说明从语言换成人类视频，平均成功率提高到原来的 3 倍多，并超过了做过机器人预训练的 LingBot-VA。这支持“人类视频携带语言没有的任务信息”。
 
-真实评测在 bimanual Franka 上进行。测试前使用 seen-task robot demonstrations 适配真实机器人运动学，测试时：
+**反直觉之处：** 视频并不对所有任务都有用。在 open microwave 上，看视频的变体只有 26%，不如只看语言但做过机器人预训练的 LingBot-VA 的 29%；三方块堆叠三者都是 0（Fig. 5）。我的理解是：视频能说明“做什么”，但执行一个没练过的铰接物体操作或长时程序列，还需要从机器人数据中学到的动力学先验，这部分视频给不了。作者也据此认为，小规模的 ICL 数据不足以解决未见的长时程任务（§4.4）。
 
-- Zero-WAM 只接收 human video instruction，不接收 language instruction；
-- LingBot-VA 接收 detailed textual task description；
-- 评测配置在机器人训练 demonstrations 中未出现。
+**没说明什么。** 第一，这是没有大规模预训练的设定；在完整预训练之上，视频相对语言的净增益要小得多，而且离不开 IFP（见 5.3 节）。第二，看视频的变体用的是整套 ICL 训练方式，论文没有说明它是否包含 IFP 和对视频的 CFG，所以这里比较的是“ICL 方案对语言”，而不只是“视频对语言”。第三，与 5.1 节一样，测试提示由未见任务自己的机器人轨迹生成，它的信息量可能高于一段在别处拍的真实人类视频。
 
-| 任务族 | Seen train combinations | Train demos | LingBot-VA（文字） | Zero-WAM（人类视频） |
-|---|---:|---:|---:|---:|
-| Object-to-container placement | 30 | 120 | 43.3% | **53.3%** |
-| Three-object sequential manipulation | 16 | 96 | 10.0% | **33.3%** |
-| Two-table-leg insertion | — | 36 | 0.0% | **16.7%** |
+### 5.3 C3：IFP 让模型真正用上了人类视频
 
-Table 3 的统计基于 30 次 real-robot trials。Zero-WAM 在三类任务上都高于 LingBot-VA，尤其是顺序操作；但比较同时改变了 instruction interface（human video vs detailed text），所以它证明的是“视频任务说明在该系统中可用”，而不是在人类视频和文字提供相同信息量时严格胜出。
+4.4 节的诊断是：没有额外约束时，模型会绕开人类视频。检验它需要两个变体（§4.4）。Zero-WAM w/o IFP 与完整方案相同，只是去掉 IFP。text-only Zero-WAM 在预训练中仍使用 HumanGen 的样本，但把人类视频条件屏蔽掉，使每对样本退化为普通的语言条件样本，测试时也只给语言。下图左半部分比较 LingBot-VA 与 text-only 变体，右半部分比较完整方案与 w/o IFP 变体。
 
-真实任务的两个重要边界：
+![Figure 6: task-balanced data and IFP ablations](ZeroWAM_论文总结-assets/figure-6-ifp-data-ablation.png)
 
-1. 物体/容器组合和目标配置未见，但 robot embodiment 已通过 seen-task demonstrations 适配；
-2. two-table-leg insertion 的绝对成功率仍只有 16.7%，说明精细物理接触仍是瓶颈，human video 能指定目标不等于机器人能稳定执行。
+**读图：** 每条轴是一个未见任务或平均，各轴的量程不同，例如 stack blocks three 轴的外圈是 10%，place empty cup 轴是 90%，所以多边形的形状会放大小量程轴上的差别。图上没有标出逐任务数值，也没有误差条。
 
-## 消融实验
+下表把两幅雷达图中三个 Zero-WAM 变体的逐任务数值读了出来。平均一行取自正文；逐任务数值是笔者从 PDF 中雷达图的矢量坐标换算的，Zero-WAM 一列与 Table 2 相差不超过 0.1 个百分点。
 
-### Human video ICL：比 text-only 多传递了任务信息
+| 未见任务 | text-only Zero-WAM（测试给语言） | Zero-WAM w/o IFP（测试给视频） | Zero-WAM（测试给视频） |
+|---|---:|---:|---:|
+| place object on scale | 22.7 | 19.6 | 24.7 |
+| stamp seal | 17.3 | 21.3 | 47.0 |
+| open microwave | 41.4 | 3.9 | 59.0 |
+| move stapler to pad | 64.9 | 56.4 | 69.1 |
+| place bread in basket | 63.9 | 39.8 | 35.0 |
+| place empty cup | 65.6 | 59.0 | 84.9 |
+| stack blocks three | 0.0 | 0.0 | 9.0 |
+| 平均 | 39.44 | 28.55 | 46.95 |
 
-Figure 5 只使用 43 个 seen RoboTwin tasks 训练，以隔离 ICL 与大规模 pretraining：
+去掉 IFP，平均成功率从 46.95% 降到 28.55%（§4.4）。降幅最大的是 open microwave，从 59.0% 跌到 3.9%；其次是 stamp seal，从 47.0% 降到 21.3%；三方块堆叠从 9% 回到 0。只有 place bread in basket 方向相反，去掉 IFP 后略高。作者据此认为，IFP 有效地激发了模型从 ICL 数据中学到的跟随人类视频的能力（§4.4）。
 
-- WAN-Action：Wan2.2 初始化，只使用语言；
-- LingBot-VA：有 robotic video-action pretraining，只使用语言；
-- Zero-WAM w/o pretrain：Wan2.2 初始化，加入 human-video instruction，但没有 Zero-WAM 的大规模 pretraining。
+**反直觉之处：** 把左右两幅图放在一起，会得到论文没有讨论的结果。去掉 IFP 的视频版平均只有 28.55%，比完全不看视频的 text-only 变体的 39.44% 还低约 11 个百分点，7 个任务中只有 stamp seal 略高；在 open microwave 上更是从 41.4% 跌到 3.9%。这与 4.4 节的捷径诊断一致：ICL 模式下语言被关闭，没学会读视频的模型实际上没有拿到任何任务说明。加上 IFP 之后，视频版才反超 text-only，但平均只高约 7.5 个百分点，而且是大起大落的平均：stamp seal 上高约 30 个百分点，place bread in basket 上反而低约 29 个百分点。所以在完整预训练之上，人类视频接口的净收益远没有 5.2 节无预训练对照中那么大，而且必须有 IFP 才是正的。这个比较的前提是三个变体除被消融的部分外训练设置相同，论文没有逐项说明。
 
-Zero-WAM w/o pretrain 的平均成功率为 36.36%，WAN-Action 为 10.98%，差值 25.38 个百分点；LingBot-VA 为 17.45%。这说明在同一 Wan2.2 起点和 seen-task training protocol 下，human video prompt 提供了文字之外的 task information。
+**说明了什么。** 对看视频的模型来说，IFP 是必需的：没有它，给视频不如给语言。这与“模型在训练中绕开了视频”的解释一致。
 
-但所有变体在 Stack Blocks Three 上都为 0%，说明少量、局部的 ICL training data 仍不足以解决 unseen long-horizon manipulation。Human video 能指定任务，不代表模型已有足够的 dynamics prior 来执行任务。
+**没说明什么。** 第一，论文没有直接检验 IFP 是否让模型“读”了视频，例如在同一场景下换一段别的任务的视频，看机器人的行为是否随之改变。IFP 也可能只是作为远期预测的辅助损失普遍改善了表示，与读不读视频无关；要区分两者，需要在 text-only 变体上也加上 IFP 做对照。第二，论文没有说明 w/o IFP 变体是在预训练阶段就去掉 IFP，还是只在后训练阶段去掉，也没有说明 text-only 变体是否保留了 IFP。第三，$K$、$s$ 和各远期块的损失权重都没有消融。
 
-注意：Zero-WAM w/o pretrain 仍然使用 Wan2.2 pretrained weights，“w/o pretrain”指没有 Zero-WAM 的大规模 robotic/HumanGen pretraining，而不是从随机初始化开始。
+### 5.4 C4：按任务均衡的大规模预训练本身就能提升跨任务迁移
 
-### IFP：抑制“忽略人类视频”的 shortcut
+5.3 节已经显示，不看视频的 text-only 变体就有 39.44%。它与 LingBot-VA 的对照，是作者检验数据设计的主要证据（Fig. 6 左图）。作者选 LingBot-VA 作参照的理由是：按任务采样的数据大多包含在 LingBot-VA 的预训练语料中，比较两者可以看出“按任务重新划分、均衡采样”是否比沿用原始分布更有利于跨任务迁移（§4.4）。
 
-Figure 6 右侧在完整 Zero-WAM recipe 下去掉 IFP：
+text-only 变体比 LingBot-VA 高 21.99 个百分点（§4.4）。按 5.1 节和 5.3 节的两张表，提升最大的是 move stapler to pad、place bread in basket 和 place empty cup：text-only 变体分别为 64.9%、63.9% 和 65.6%，LingBot-VA 分别为 23.3%、17.3% 和 42.3%。
 
-- full Zero-WAM：平均 46.95%，Stack Blocks Three 为 9%；
-- Zero-WAM w/o IFP：平均 28.55%，Stack Blocks Three 为 0%。
+**说明了什么。** 不给人类视频，Zero-WAM 的预训练数据和配方就已经把 LingBot-VA 的平均成功率翻了一倍多，相当于主表 29.50 个百分点差距的约四分之三。
 
-这是论文最强的机制性结果之一。IFP 并不直接读取 human video，只有主 video branch 能把 human-video task information 写进 $\phi_{i+1}$，所以 IFP 的提升说明多步 future prediction 确实在惩罚“只看最近 robot history”的策略。
+**没说明什么。** 作者认为这一对照隔离了任务均衡预训练数据的作用。但 text-only 变体与 LingBot-VA 之间不只差采样方式：它的预训练还包括 HumanGen 中的机器人轨迹，其中 30,247 条来自内部数据集，不在 LingBot-VA 的语料里（§2.3）；两者的预训练算力和后训练的数据配比也不同，而论文没有给出 LingBot-VA 的预训练预算。因此，这 22 个百分点应理解为 Zero-WAM 整套预训练数据和配方相对 LingBot-VA 的增益；任务均衡采样是其中一部分，但没有被单独隔离。要隔离它，需要用同样的数据、按原始分布采样做对照，论文没有给出。
 
-不过 IFP 是额外的训练监督和额外模块，且训练时多个 future targets 并行预测，不等价于测试时进行同样长度的闭环 rollout。它证明的是 representation shaping，而不是 IFP 作为独立 world-model planner 的能力。
+**反直觉之处：** 大规模预训练的收益集中在少数任务上。把 Fig. 5 中没有大规模预训练的视频版与完整方案（Table 2）相比，平均从 36.36% 升到 46.95%，主要来自 open microwave 和 place empty cup，前者从 26% 升到 59%，后者从 46% 升到 85%，三方块堆叠也从 0 升到 9%。stamp seal 和 move stapler to pad 反而略降，分别从 53% 降到 47%、从 74% 降到 69%，不过 Fig. 5 没有误差条，这两处差距可能在噪声范围内。作者用三方块堆叠从零到非零，论证大规模、任务多样的 ICL 预训练是必要的（§4.4）；但这组对比同时加入了 Task-diverse VA 和 HumanGen 两部分预训练，不能把收益单独归给配对数据的规模。论文也没有给出成功率随 HumanGen 任务数变化的曲线。
 
-### Task-balanced robotic pretraining：数据分布本身是大因素
+### 5.5 C5：真机上跟随人类视频完成未见配置
 
-Figure 6 左侧将 human-video condition mask 掉，构造 text-only Zero-WAM；它仍保留 ICL samples 和 task-balanced robotic pretraining，但不再让模型看到 human video。该变体平均为 39.44%，高于 LingBot-VA 的 17.45%，高 21.99 个百分点。
+前面的证据都来自仿真；C5 检验真机上能否跟随人类视频。实验在双臂 Franka 上进行，测三个任务族（§4.3）。每个任务族先采少量已见配置的机器人示范，用来让策略适应真机运动学，评测配置不出现在这些示范中。测试时 Zero-WAM 只看人类视频，不给语言；LingBot-VA 则拿到详细的文字任务描述。第一个任务族是把物体放进容器，每个测试配置中至少有一个物体或容器没在机器人示范中出现。第二个是按人类视频展示的任意顺序操作三个物体，其中包括没见过的物体和容器。第三个是把两条桌腿插进底座上指定的孔，由视频指定哪种颜色的桌腿插哪个孔（§4.3）。
 
-这个结果说明 task-level repartitioning 和 balanced sampling 对 cross-task transfer 有明显作用，即使没有 human video 条件。但这个对照仍不是完全等参数/等语料的单变量实验：Zero-WAM 与 LingBot-VA 的具体 pretraining corpus、训练 schedule 和模型 recipe 并非全部公开对齐，因此更准确的结论是“task-balanced data 很可能是主要贡献之一”，而不是已严格证明其单独贡献。
+下表转写自 Table 3，每格 30 次试验。成功次数由百分比还原；p 值是笔者用双侧 Fisher 精确检验算的，输入为两边的成功次数和试验数 30。
 
-## Evidence Audit
+| 任务族 | 训练组合 | 训练示范 | LingBot-VA（文字） | Zero-WAM（人类视频） | p |
+|---|---:|---:|---:|---:|---:|
+| 物体放入容器 | 30 | 120 | 43.3%（13/30） | 53.3%（16/30） | 0.61 |
+| 三物体顺序操作 | 16 | 96 | 10.0%（3/30） | 33.3%（10/30） | 0.057 |
+| 双桌腿插入 | – | 36 | 0.0%（0/30） | 16.7%（5/30） | 0.052 |
 
-| Claim | Direct evidence | Controls / ablations | Assessment |
+**说明了什么。** 在需要指定顺序和插孔的两个任务族上，看视频的 Zero-WAM 明显高于拿详细文字的 LingBot-VA，差距接近常用的 0.05 显著性水平；物体放入容器上 10 个百分点的差距，在 30 次试验下不显著。从 Fig. 4 看，真机实验的人类视频像是在另一张桌子上实拍的人手画面，物体摆放也与机器人场景不同。如果确实是实拍，这是全文唯一一处用真实人类视频作提示的定量证据。不过论文对 Real-world ICL 用的词是“采集”（collect），又把它列为 HumanGen 的子集，没有明确说明真机提示是实拍还是生成的（§2.3）。
+
+**没说明什么。** 第一，这里测的是已训练任务族内的新配置，即新物体、新顺序和新插孔，而不是新任务；模型用这三个任务族共 252 对人-机样本做过后训练（§2.3）。第二，两边的任务接口不同，又没有 text-only 版的 Zero-WAM 作对照，因此无法区分真机上的优势来自视频接口，还是来自 Zero-WAM 的预训练。第三，灯泡插入等未见任务只在 Fig. 4 中有定性画面，没有成功率。
+
+### 5.6 证据索引
+
+| 主张 | 直接证据 | 对照 / 消融 | 判断 |
 |---|---|---|---|
-| Human video 能作为 unseen task specification | Figure 5：相同 Wan2.2 起点、43 seen tasks，human-video variant 36.36% vs text-only 10.98% | ICL ablation，且报告了 per-task 结果 | **较强支持**；仍限于生成视频和 RoboTwin task family |
-| IFP 能让模型使用 human video 而非 shortcut | Figure 6：46.95% vs 28.55%，Stack Blocks Three 9% vs 0% | w/o IFP 对照；IFP 不直接读 human video | **较强支持**；证明的是训练表示作用，不是测试时长 rollout |
-| task-balanced robot data 改善 cross-task transfer | text-only Zero-WAM 39.44% vs LingBot-VA 17.45% | human video 被 mask 掉 | **部分支持**；仍混合了 pretraining corpus、recipe 和初始化差异 |
-| 完整 Zero-WAM 优于视频—动作 baseline | Table 2：7 tasks 平均 46.95% vs 17.45% | 3 seeds、每 task 每 seed 100 closed-loop rollouts | **结果支持**；主表同时改变任务接口、预训练和数据规模，归因不唯一 |
-| 可以执行真实世界未见配置 | Table 3、Figure 4：三类真实任务均高于 LingBot-VA | 使用 seen-task demos 适配 Franka，测试配置 hold out | **初步支持**；只有 30 trials，且 human-video/text interface 不同 |
-| HumanGen 可规模化解决 human-robot pair scarcity | 74.2K pairs、8.6K tasks、自动生成 pipeline | 多数据源、VLM quality scoring | **规模主张支持**；质量通过率、人工审计、生成成本和跨模型稳定性未验证 |
-| 方法具有开放环境泛化能力 | 论文使用 “open-ended” 目标，但只评估 RoboTwin 7 tasks 与 3 个 real task families | 没有 LIBERO-Plus 或系统 OOD benchmark | **未验证**；不能从当前结果推出广泛鲁棒性 |
+| C1 | 5.1 节；Table 2 | WAN-Action、LingBot-VA；3 个评测种子，每任务每种子 100 次 | 支持；同时改变接口、数据和 IFP，归因见 C2–C4 |
+| C2 | 5.2 节；Fig. 5 | 同初始化、同机器人数据，只换任务说明 | 无预训练时支持；完整预训练之上净增益约 7.5 个百分点，且依赖 IFP |
+| C3 | 5.3 节；Fig. 6 右图 | 去掉 IFP；与 text-only 变体对照 | 支持“IFP 必要”；“IFP 让模型读视频”的机制未直接验证 |
+| C4 | 5.4 节；Fig. 6 左图、Fig. 5 对 Table 2 | text-only 变体对 LingBot-VA | 部分支持；任务均衡采样与额外数据、训练预算混在一起 |
+| C5 | 5.5 节；Table 3、Fig. 4 | LingBot-VA，给详细文字 | 部分支持；每族 30 次，只测已训练任务族内的新配置 |
 
-### Baseline fairness
+跨主张看，主表 29.50 个百分点的差距大致可以这样拆：约 22 个百分点在不看视频时就已出现（见 5.4 节），视频加 IFP 再贡献约 7.5 个百分点（见 5.3 节）。此外，语言 dropout、对视频的 CFG 和 RoPE 偏移这几项可能影响“用不用视频”的设置都没有消融，所有消融图也都没有误差条。
 
-- 模型 family 相对合理：WAN-Action 是 Wan2.2 + 同一 MoT framework 的直接 baseline，LingBot-VA 是已有 video-action pretraining baseline。
-- 数据条件不完全一致：Zero-WAM 获得 Task-diverse VA、HumanGen 和 IFP，WAN-Action 只在 seen RoboTwin tasks 上训练，LingBot-VA 只有其已有 pretraining。
-- 任务条件不完全一致：Zero-WAM 主评测看 human video，baseline 看 language；真实评测更是 Zero-WAM 看 human video、LingBot-VA 看 detailed text。
-- 优点是 Figure 5 把 ICL 单独放回相同 Wan2.2 起点与 seen-task training 中，Figure 6 又分别测试 IFP 和 task-balanced data，部分缓解了归因问题。
+## 6. 局限与失败场景
 
-### Missing decisive experiment
+上面的证据边界，大多可以追溯到方法中的几个构造性选择。下面逐条写出它们可能在什么场景下导致失败。
 
-最关键的缺失实验是一个完整的、同一大规模 pretraining recipe 下的四路 factorial 对照：
+**测试提示与训练提示出自同一条流水线 → “零样本”的含义比字面窄。** 仿真中的人类视频提示，是 4.2 节的流水线从 7 个未见任务自己的机器人示范转换而来的（§4.2）。模型确实没见过这些任务的机器人动作，也不更新参数；但它在测试时拿到的是一段完整演示该任务的视频，而且这段视频与训练提示出自同一套生成模型，风格和外观对齐程度都在训练分布之内（见 4.2、5.1 节）。我的判断：按机器人数据算，这是零样本；按任务演示算，它更接近单样本模仿。真正部署时，提示会是人在别处拍的真实视频，视角、手部遮挡、背景和时长都会不同。仿真中没有测这种情况，真机上的近似证据又局限于已训练的任务族（见 5.5 节）。
 
-1. language-only、无 IFP；
-2. human-video、无 IFP；
-3. language-only、有 IFP；
-4. human-video、有 IFP。
+**任务信息只经由预测视频传给动作 → 视频一旦出错，动作随之出错。** 动作分支不看人类视频，并且训练时以真实的下一块视频为条件、推理时以生成的视频为条件（见 4.3 节）。在长时程任务中，每一块视频的生成误差都会传给逆动力学，再通过执行结果进入下一块的历史。三方块堆叠在完整方案下只有 9%，在其余所有变体中都是 0（见 5.2、5.3 节）；论文没有区分失败来自任务理解、视频生成还是动作反解。
 
-四者应使用相同的 robot data、HumanGen trajectories、训练步数、模型参数和推理预算，并进一步比较真实 human video 与 generated human video。这样才能分离 human-video interface 与 IFP 是否存在交互，而不是只分别展示它们有效。
+**反捷径机制没有被直接测量 → 提示与场景先验冲突时，行为未知。** IFP 的作用只能从成功率间接推断（见 5.3 节），而语言 dropout 和视频 CFG 这两项同样影响“用不用视频”的设置都没有消融（见 4.4、4.5 节）。如果未见任务的初始场景与某个已见任务很像，视频却要求做另一件事，模型会跟随视频还是跟随历史惯性，论文没有测试。这正是捷径最可能重新出现的情形（推断）。
 
-## 关键与非常规结果
+**生成数据只由 VLM 把关 → 模型可能学到生成器特有的线索。** HumanGen 的质量只靠 VLM 打分把关，论文没有报告通过率、人工抽检或打分一致性（见 4.2 节）。生成视频可能带有生成器特有的画面风格或镜头运动，而测试提示出自同一流水线，模型依赖这类线索不会在评测中受到惩罚（推断）。换用真实人类视频或另一个生成器时，这类依赖就会暴露。
 
-### 1. 任务接口的提升比单纯换模型更关键
+**只在 clean 设定的桌面任务上评测 → 视觉鲁棒性和更复杂的环境未知。** RoboTwin 2.0 以强域随机化为卖点，本文只用了 clean 设定；7 个未见任务和 43 个已见任务都来自同一个仿真平台、同一类双臂桌面操作（§4.2）。作者也承认实验主要是固定底座的桌面操作，移动操作和更长时程的任务留给未来（§5）。在杂乱背景、光照变化或相机变化下，人类视频与机器人场景之间的对应能否建立，没有证据。
 
-在 Figure 5 的同 Wan2.2 起点、seen-task-only training 中，human video 使平均成功率从 10.98% 到 36.36%。这不是“模型变大”或“多训练数据”造成的，而是任务条件从 text-only 变成了视觉状态变化说明。它改变了对 zero-shot cross-task 的理解：瓶颈不只是 action generalization，也可能是任务意图的表达带宽。
+**每一步都要生成视频 → 部署成本未知。** 部署时每个控制步都先生成一块未来视频，ICL 模式还要做 CFG（见 4.5 节），但论文没有报告延迟和控制频率。对需要高频闭环的精细操作，例如插入时的接触调整，这可能成为瓶颈（推断）。
 
-### 2. IFP 的作用是反 shortcut，而不是普通的 multi-horizon prediction
+## 7. 我的判断
 
-IFP target 是从当前 representation 预测更远的 robot video，而且不能直接看 human video。它因此把 auxiliary loss 的作用对象从“额外生成一个未来”变成“迫使主干内部表示携带 ICL 任务演化”。Stack Blocks Three 从 0% 到 9% 虽然绝对值不高，却是很有信息量的 barrier-breaking result。
+综合来看，这是一篇把数据构造、任务接口和训练约束组合在一起的工作：方向有价值，主结果扎实，但贡献的来源比摘要呈现的更偏向数据一侧。
 
-### 3. 数据重平衡与人类视频不是可忽略的工程细节
+**问题价值：高。** 跨任务泛化是通用操作策略绕不开的问题，而“用一段视频告诉机器人做什么”是比写更长的文字更自然的接口。把人-机配对的来源从人工采集换成从机器人轨迹生成，使这个接口第一次能在数千个任务的规模上训练（Table 1），这对整个方向有直接意义。
 
-text-only Zero-WAM 仍达到 39.44%，高于 LingBot-VA 的 17.45%，说明不看 human video 时，task-balanced robot pretraining 也能显著提高 cross-task transfer。Zero-WAM 的主结论不能简化为“human video + IFP 带来全部提升”；数据构造本身可能是同等重要的主贡献。
+**新颖性：主要在数据机制和一个干净的训练约束。** 以人类视频为策略提示，有 BC-Z、Vid2Robot 等前作；先预测视频、再用逆动力学解码动作，来自 UniPi 和 LingBot-VA 一线；多块未来预测来自同一团队的 Next Forcing。新的地方有两处。一是反向生成配对数据的流水线，让配对规模随机器人数据的任务覆盖增长。二是 IFP 中“辅助分支不准看上下文”这一约束，它把一个普通的多步预测损失，变成了专门针对“忽略上下文”的训练信号。任务均衡采样是常见的数据工程，在本文中却贡献最大（见 5.4 节）。
 
-### 4. 自动生成数据把采集瓶颈变成了生成和验证瓶颈
+**技术正确性：设计自洽，关键机制缺少直接验证。** 动作分支不看人类视频，与逆动力学的分工一致；IFP 不看 $h$ 的论证在逻辑上成立。但“模型因为 IFP 而读了视频”只由成功率间接支持（见 5.3 节），几项同样可能影响这一点的设置也没有消融（见 5.6 节）。
 
-HumanGen 避免了人工逐任务拍摄 74K 对视频，但需要 VLM task parsing、首帧编辑、视频生成和 VLM quality scoring。生成模型可能把任务名、对象关系或视觉风格以非预期方式编码进 prompt/video，VLM judge 也可能偏好“看起来合理”而非物理可执行的样本。论文报告了数据规模，没有充分报告这一新瓶颈的质量与成本。
+**实验充分性：主结果扎实，归因偏乐观。** 主表每个任务有 300 次 rollout，差距远大于评测噪声；消融则没有误差条，真机每族只有 30 次试验。最重要的是，作者把关键归于人类视频接口，把任务均衡的数据称为工程基础（§2、§5）；而把 Fig. 6 左右两图放在一起看，主表差距的约四分之三在不看视频时就已出现，视频的净增益依赖 IFP（见 5.3、5.4 节）。
 
-### 5. “zero-shot”是任务级的，不是绝对无数据的
+**工程性价比：门槛高。** 复现需要 15,360 GPU 时的预训练，以及一条调用多种大型 VLM、图像编辑和视频生成模型的流水线；部署时每步都要生成视频，推理开销没有报告。好在项目页列出了代码、预训练权重、RoboTwin 后训练权重和 HumanGen 数据集的链接；如果这些资源完整可用，复现者可以跳过预训练和数据生成这两个最贵的环节。
 
-模拟评测不把 7 个任务的 robot actions 用于 post-training，但利用它们的 robot trajectory 生成 human prompt；真实 Franka 也先用 seen-task demos 适配 embodiment。Zero-WAM 的真实含义是“未见任务不需要机器人动作示范和部署时参数更新”，不是“完全没有来自任务轨迹的先验”或“无需任何 embodiment calibration”。
+**可迁移性。** 最值得迁移的是 IFP 背后的原则：当策略能靠历史和已知条件完成训练目标时，提供再丰富的上下文也不会被利用；需要设计一个只有读懂上下文才能降低的辅助损失，并禁止辅助分支直接访问上下文。它同样适用于以目标图像、语言子目标或示范轨迹为条件的策略。从机器人轨迹反向生成提示的做法，也可以为其他提示模态造配对数据。
 
-### 6. video-to-action 链路引入了隐藏的误差传递
+**最可能失败的场景**是用一段在别处实拍的人类视频，去指定一个需要新技能的长时程任务：提示偏离生成流水线的分布，所需的动力学先验不在预训练中，误差还会沿视频到动作的链条累积（见 5.2 节和第 6 章）。
 
-action Transformer 训练时读取 ground-truth future robot video，推理时读取生成视频。human video 的理解错误、视频生成伪影和动作反演误差会串联起来；论文的高 success 同时证明了这条链路在当前任务上可用，但没有单独告诉我们瓶颈来自 task understanding、future video quality 还是 inverse dynamics。
+**最关键的缺失实验**是在同一套大规模预训练上做全因子对照：任务说明取“只给语言、只给人类视频、两者都给”三种，每种分别有无 IFP，共六个变体，各跑多个训练种子；再加一组换提示测试，在同一初始场景下给出另一个任务的人类视频，看机器人是否改做提示中的任务。前者能回答视频和 IFP 各自贡献多少、两者是否有交互；后者能直接检验模型是否真的在读视频。
 
-## Assumptions and Failure Modes
+**最值得做的下一步**是把仿真中的测试提示换成真人实拍的视频，或者换一个训练中没用过的生成器来生成，测量成功率下降多少；再在 HumanGen 中逐步增加任务数，画出未见任务成功率随任务覆盖变化的曲线，检验作者“任务覆盖是关键”的说法（§2.3）。
 
-### 关键假设
+## 8. 与已有工作的联系
 
-- **人类视频足以指定 manipulation semantics**：假设视频中的目标、顺序和状态变化可以跨 human/robot embodiment 迁移。
-- **语义对应比动作对应更重要**：假设机器人无需复制人手轨迹，只要恢复同一 task evolution 即可。
-- **生成的 human video 保留了可执行相关信息**：假设图像编辑和视频生成没有改变对象身份、目标关系或关键接触顺序。
-- **task-balanced sampling 能改善可迁移性**：假设按 action + object 划分任务能够降低重复 teleoperation 对预训练的支配。
-- **IFP 能暴露 shortcut**：假设更远 future chunk 不能仅靠短期 robot history 预测，因而会迫使模型读取 human video。
-- **预测的 robot video 足以做 inverse dynamics**：假设视频 branch 的生成误差不会破坏 action Transformer 的动作恢复。
-- **RoPE offset 足以隔离两种视觉来源**：假设 height-axis 的位置偏移不会造成新的位置外推或 modality confusion。
+Zero-WAM 处在“视频作为策略的中间表示”和“示范作为策略的提示”两条线的交汇处。
 
-### 可能的 shortcut
+**与 UniPi。** [[UniPi_技术总结|UniPi]] 先根据文字生成一整段完成任务的未来视频，再用逆动力学把视频转成动作；Zero-WAM 的动作分支正是这种逆动力学。差别有两点：Zero-WAM 按块自回归，每一步都结合最新的观测和动作历史；它的任务条件也从文字换成了人类视频。
 
-- 模型可能利用 human video 的拍摄风格、视角、背景或合成伪影识别数据来源，而不是理解对象状态变化。
-- VLM 生成 prompt 时使用了从 robot video 解析出的 task info；human video 与 robot trajectory 的语义匹配可能比真实自然人类视频更规整。
-- 训练中 action loss 通过 ground-truth future robot video 获得更干净的 inverse-dynamics 输入，可能高估推理时的生成视频条件。
-- 43 seen / 7 unseen 的任务划分是 benchmark 内部的 task split，不等于对全新物理、移动场景或开放世界的泛化。
-- human video 在 ICL 推理中缓存为 prefix memory，视频长度、视角和 token 数量变化可能影响计算成本与注意力分配。
+**与 DreamZero。** [[Robot/WAM/DreamZero_Technical_Report|DreamZero]] 同样把 WAM 当作零样本策略，并发现只加入 12 分钟没有动作标签的人类视频作为训练数据，未见任务的进度就能从 38.3% 升到 54.3%。两者都利用人类视频，用法却不同：DreamZero 把人类视频当训练数据，增强视频分支对任务动态的理解；Zero-WAM 把人类视频当部署时的任务说明，并为此构造了带机器人动作的配对。
 
-### 已暴露的失败边界
+**与 Light-WAM。** [[Robot/WAM/LightWAM_论文总结|Light-WAM]] 只在训练时用未来视频预测来塑造表示，推理时直接解码动作。IFP 是同一思路在 Zero-WAM 内部的局部应用：远期未来的预测只在训练时存在，用来塑造主干表示，部署时移除；不同的是，Zero-WAM 推理时仍要生成下一块视频。
 
-- Stack Blocks Three：完整模型仍只有 9%，IFP 去掉后为 0%，说明长时程组合任务是明显瓶颈。
-- Place object on scale：24.67%，说明并非所有 unseen object/container 迁移都稳定。
-- Two-table-leg insertion：真实成功率 16.7%，精细物理接触和插入容错仍困难。
-- 论文主要研究 stationary tabletop manipulation，未验证 mobile manipulation、动态场景或 substantially longer-horizon tasks。
+**与 Flex-π。** [[Robot/VLA/PI/Flex-Pi_论文总结|Flex-π]] 同样建立在 Wan-2.2 的视频隐空间和 MoT 结构上，它用 cross-modality forcing 要求每个模态都能由其他模态预测出来，迫使表示学到跨模态的结构。IFP 与它属于同一类训练约束：设计一个必须调动某类信息才能完成的预测目标，而不是指望模型自发地利用这类信息。
 
-## 实践成本与可迁移性
+**与 VPP2。** [[VPP2-paper-reading-notes|VPP2]] 也把未见任务的泛化押在视频模型上，它用完整操作事件和细粒度文字来改进视频模型对指令的遵循；Zero-WAM 则直接把指令换成人类视频。两者从“把文字写清楚”和“改用视频说明”两个方向，处理同一个瓶颈：任务说明的信息量不够。
 
-### 成本
+**与 WLA。** [[Robot/WAM/WLA_reading_notes|WLA]] 用文字子任务窗口和语言记忆显式表达任务进度；Zero-WAM 没有显式的子任务表示，任务的时间结构来自人类视频，并通过 IFP 的远期预测压进主干表示。前者可读、可检查，后者不需要子任务标注，但出错时更难诊断。
 
-- 预训练成本为 15,360 GPU hours，RoboTwin post-training 另使用 64 GPUs × 4,000 steps。
-- HumanGen 需要多个 VLM、图像生成和视频生成模型；若使用商业 API，数据生成成本、速率限制和版本漂移都必须纳入复现预算。
-- 推理时要先生成未来 robot video，再生成 action chunk；论文没有给出完整 latency、显存和控制频率，因此不能直接把“闭环可用”解释成实时部署。
-- ICL 视频只编码一次并缓存 prefix memory，但长视频和多视角输入仍可能增加 context/token 成本。
-
-### 适合的场景
-
-- 任务目标、顺序或空间关系很难用文字完整描述，但人类能快速录制一段示范视频。
-- 需要跨物体、容器、颜色或配置迁移，且可以接受测试时先预测 robot visual state。
-- 有较大机器人视频预训练资源，愿意为任务级数据平衡和 human-video generation 投入离线成本。
-
-### 不应直接承诺的能力
-
-- 不应称为测试时 model-predictive control：Zero-WAM 生成未来视频是动作链路的一部分，不是对候选动作进行显式规划或搜索。
-- 不应称为完全 zero-data：未见任务的 human prompt 及真实 embodiment adaptation 仍需要数据。
-- 不应默认适用于任意自然人类视频：论文中的 HumanGen 经过任务解析、首帧编辑、视频生成和 VLM 筛选，分布比 in-the-wild video 更受控。
-- 不应只用平均 success rate 代表长时程能力；最难任务的 0–9% 结果仍然揭示了明显尾部风险。
-
-## 相关笔记
-
-- [[Robot/WAM/DreamZero_Technical_Report|DreamZero]]：同属因果 WAM 与 video-action 路线；DreamZero 重点是视频—动作生成及其 zero-shot policy，Zero-WAM 则把 human video 变成部署时的 task specification，并用 IFP 抑制 ICL shortcut。
-- [[Robot/WAM/LightWAM_论文总结|Light-WAM]]：对照“future video 只作训练监督、推理直接动作解码”的高效 WAM；Zero-WAM 反过来必须在推理时先生成 robot video，任务接口和效率目标不同。
-- [[Robot/WAM/WLA_reading_notes|WLA]]：同样把 world representation 与 action generation 放在统一模型中，但 WLA 通过语言子任务和可选 test-time scaling 传递任务信息，Zero-WAM 的核心条件是 human video。
-- [[Robot/VLA/PI/Flex-Pi_论文总结|Flex-π]]：从多流 RGB/pointmap/DINO future supervision 讨论 WAM 的可部署性；Zero-WAM 更关注跨任务的 human-video ICL 和数据规模。
-- [[Robot/WAM/OA_WAM|OA-WAM]]：对照 object-addressable slot routing；Zero-WAM 没有显式对象地址，而是让 dense video representation 通过 causal prediction 与 IFP 携带任务状态。
-
-## Open Questions
-
-1. 在相同的大规模 pretraining、相同 HumanGen robot source 和相同 post-training 下，同时做 language-only/human-video × with-IFP/without-IFP 的完整 factorial ablation，human video 与 IFP 是否存在协同效应？
-2. 将 generated human video 替换成真实人工视频、不同视频生成器或跨生成器 held-out prompt 后，性能是否保持？VLM judge 的过滤阈值是否决定了结果？
-3. action Transformer 若训练时也使用生成的 future robot video，或改成直接读取主 video representation，能否减少 teacher-forcing mismatch？
-4. human video 的时长、视角、手部遮挡、机器人视角差异和 prefix token 数量如何影响任务迁移与推理成本？
-5. 在 LIBERO-Plus、RoboTwin 的更强 domain randomization、未见相机、未见物理参数、移动操作和动态场景中，Zero-WAM 是否仍能保持 task-level generalization？
-6. 能否把 IFP 从并行的 auxiliary predictor 扩展为带 uncertainty 的未来状态摘要，让 action Transformer 知道何时不应信任生成视频？
-7. 如果只给一段 human video 而没有对应 robot trajectory 参与数据构造，模型能否从更广泛的 in-the-wild human video 学到同样的 task specification？
-
-## 总结
-
-Zero-WAM 的核心贡献是把机器人未见任务泛化拆成三个可操作部分：用 HumanGen 规模化构造“人类视频—机器人动作”的语义配对，用 task-balanced VA 让预训练覆盖更多任务，而用 IFP 防止模型在 teacher forcing 下只依赖语言和机器人历史。结果表明，human video 确实能作为比文字更具体的任务说明，且 IFP 对最难的长时程任务有关键作用。
-
-但这是一套依赖数据和协议的完整 recipe，而不是一个只靠模型结构就能泛化的 magic module。主结果混合了数据、预训练、任务接口和 IFP；HumanGen 的自动生成质量与成本尚未充分审计；action branch 还面临 ground-truth/generated future video 的训练—推理差异。最准确的定位是：一个以人类视频为部署时任务条件、以未来 robot video 为语义中间表示、面向任务级 cross-task generalization 的 causal World Action Model，而不是完全无数据的通用机器人策略或测试时规划器。
+**与 OA-WAM。** [[Robot/WAM/OA_WAM|OA-WAM]] 用可按对象寻址的 slot，解决“指令中的物体对应场景中的哪个实例”。Zero-WAM 用视频直接展示被操作的物体，也在处理这个指代问题，但不提供显式的对象级接口，目标物体的身份只隐含在稠密的视频表示里。
