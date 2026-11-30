@@ -104,6 +104,11 @@ Use this index for robotics foundation models, Vision-Language-Action models, Ph
   - Importance: high
   - Notes: Start here for model-based RL on humanoid motion tracking, especially why first-order gradients through a learned simulator surrogate beat PPO, the role of the critic, and the caveats of the 1000x GPU-hour claim.
 
+- [[Robot/WAM/WAVE-0_论文阅读笔记|WAVE-0 论文阅读笔记]]
+  - Topic: WAVE-0, latent world action model, π0.5, frozen SigLIP feature space, residual latent world model, counterfactual ranking loss, latent action plans, future-conditioning resampler, auxiliary world-model supervision, LIBERO-Plus/Pro, RoboTwin 2.0.
+  - Importance: high
+  - Notes: Start here for adding an action-grounded latent world model to a VLA. The π0.5+WM auxiliary-loss baseline already gives +9.13 on RoboTwin while inference-time future conditioning adds only ~2 points; includes code-verified gradient flow (undisclosed detach), resampler structure, and the full Q&A from our close reading.
+
 ## Physical Intelligence PI Series
 
 - [[Pi_0机器人文章分析|pi0 机器人文章分析]]

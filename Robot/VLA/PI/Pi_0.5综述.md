@@ -932,6 +932,7 @@ WAM 不是天然没有这个困扰，
 - [[MEM 文章分析|MEM]]：长程任务中的 memory 机制。
 - [[Pi0_7_technical_report|pi0.7]]：rich context 和 steerable generalist VLA 的后续发展。
 - [[RL/SmoothRL_论文阅读笔记|SmoothRL]]：以 task-finetuned π0.5 为 frozen base policy，在异步 action-chunk 执行中学习 raw-action residual correction。
+- [[Robot/WAM/WAVE-0_论文阅读笔记|WAVE-0]]：在 π0.5 上外挂 257M 潜空间世界模型，用预测的 SigLIP 未来特征条件化动作专家；辅助损失基线与推理时条件的贡献对比。
 
 
 

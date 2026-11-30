@@ -1,6 +1,6 @@
 # Reading Status
 
-Updated: 2026-11-30
+Updated: 2026-12-01
 
 ## Finished
 
@@ -74,6 +74,8 @@ Updated: 2026-11-30
   - [[Robot/WAM/WM-DAgger_论文阅读笔记|WM-DAgger 论文阅读笔记]]
 - SuperMimic
   - [[Robot/WAM/SuperMimic_论文阅读笔记|SuperMimic 论文阅读笔记]]
+- WAVE-0
+  - [[Robot/WAM/WAVE-0_论文阅读笔记|WAVE-0 论文阅读笔记]]
 - VQ-VAE
   - [[VQVAE_综述|VQ-VAE 综述]]
 - PPO
