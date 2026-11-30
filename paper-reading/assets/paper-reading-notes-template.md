@@ -1,118 +1,131 @@
 # {{Paper Title}}
 
+<!--
+写作顺序：
+1. 先在草稿中写出六句论证主线：问题 → 瓶颈 → 洞察 → 做法 → 证据 → 边界。
+2. 按主线写完整版（第 1–8 章；第 1–6 章依次展开主线的六环）。
+3. 最后从完整版压缩出精简版；“来龙去脉”的六段就是六句主线的扩写。
+完成后删除本注释和所有占位说明。
+-->
+
+> **论文**：{{full title}}（{{venue}} {{year}}）· [Paper]({{url}}) · [Code]({{url}})
+> **作者**：{{authors}}
+> **任务与设定**：{{task and setting}}
+> **阅读日期**：{{YYYY-MM-DD}}
+
 ## 精简版
 
 ### 一句话结论
 
-用一句不沿用作者包装的话说明：它解决什么问题、核心手段是什么、是否成立。
+<!-- 约 100 字以内：解决什么问题、核心手段是什么、成立到什么程度。不堆模块名和缩写。 -->
 
-### 核心方法
+### 来龙去脉
 
-1.
-2.
-3.
+<!-- 六段依次对应主线六句，每段 1–4 句、只承载一个要点，段与段之间要有因果承接。尽量不用括号标签。 -->
 
-### 关键结果
+**问题。** <!-- 任务是什么，为什么重要。 -->
 
-- 只保留 2–4 个非常规、反直觉、揭示边界或影响决策的结果，并附 Table/Figure 定位。
-- 不写“更大模型更好、更多数据更好、ours 常规涨点”等预期结果。
+**瓶颈。** <!-- 现有最强做法怎样做、卡在哪里、根因是什么。作者的诊断与证据不一致时，写“作者认为……”，再写证据指向什么。 -->
 
-### 主要限制
+**洞察。** <!-- 作者抓住了什么观察，它为什么能绕过上面的根因。 -->
 
-- 写出最影响结论可信度或实际应用的 2–4 项限制。
+**做法。** <!-- 洞察如何落成方法：按因果顺序交代 2–3 个关键设计，每个设计先说它解决的问题。 -->
+
+**证据。** <!-- 最直接支持主张的实验，2–4 组关键对比写清对照对象并附出处；必要时补一个修正认知的非常规结果。 -->
+
+**边界。** <!-- 最影响结论的一到两条：证据到哪里为止、最可能在什么条件下失效、这些条件来自哪个假设或设计。 -->
+
+<!-- 可选：嵌入第 3 章的整体架构图，只配一句说明。 -->
 
 ### Takeaway
 
-> 保留一条可迁移、可验证或可推翻的认知。
+> <!-- 一条可迁移、可验证或可推翻的认知。 -->
 
 ---
 
-# 完整版
+## 1. 背景与问题
 
-## Metadata
+<!--
+读者设定：熟悉 ML 或机器人，但没读过这篇论文，也未必熟悉该子领域。
+写清任务定义、输入输出、监督信号、评价指标和部署场景。
+后文会用到的背景概念（关键 baseline、算法、领域惯例）在这里解释，或链接已有笔记；
+需要一句以上解释的概念单独成句，不要塞进括号。
+-->
 
-- Authors / venue / year:
-- Paper / code:
-- Task and setting:
-- Reading date:
+## 2. 现有方法为什么不够
 
-## One-sentence Verdict
+<!--
+最强且公平的 baseline 怎样做 → 在哪个环节失效 → 根因是什么 → 为什么不能靠调参、加数据或加算力直接解决。
+最后用一句话引出作者的出发点。
+-->
 
-> 用一句不沿用作者包装的话说明：它解决什么问题、核心手段是什么、是否成立。
+## 3. 核心洞察与整体思路
 
-## Key Figures
+<!--
+洞察是什么，如何针对第 2 章的根因；相对 baseline 精确替换、增加或删除了哪个环节。
+本章末说明第 4 章的展开顺序，以及每个模块对应哪个子问题。
+-->
 
-![Figure N: short description](<notes-stem>-assets/figure-N-short-name.png)
+![Figure N: overview](<notes-stem>-assets/figure-N-overview.png)
 
-**读图：** 说明数据流、变量映射或实验趋势；补充该图能支持什么、不能支持什么。
+**读图：** <!-- 沿数据流说明各部分的关系，以及读者应关注的部分。 -->
 
-## Problem and Baseline
+## 4. 方法：每一步为什么这样设计
 
-- **Problem:**
-- **Why it matters:**
-- **Baseline pipeline:**
-- **Exact delta:**
+### 4.1 {{模块名}}：{{它要解决的问题}}
 
-## Method
+<!--
+用连贯的段落写清：
+- 问题从哪里来（第 3 章或上一个模块）；
+- 做法（输入、输出、变换、训练信号），公式之后立即解释变量和直觉；
+- 为什么有效；
+- 代价或新问题，它会成为下一个模块的动机。
+这个模块引入的隐含假设在这里写清“是什么、从哪里来”；它的后果留给第 6 章。
+需要的图放在这里，并写“读图”。
+-->
 
-### Data flow
+### 4.2 {{模块名}}：{{上一个模块留下的问题}}
 
-1.
-2.
-3.
+### 4.N 训练与推理流程汇总
 
-### Objective and supervision
+<!-- 训练时和推理时各保留哪些组件；完整数据流、损失汇总或伪代码。 -->
 
-- Inputs / outputs:
-- Main losses:
-- Training-only components:
-- Inference-time components:
+## 5. 实验：主张是否成立
 
-### Assumptions and inductive biases
+主线要成立，需要以下主张为真：
 
-- Explicit assumptions:
-- Hidden assumptions:
-- Possible shortcuts or leakage:
+- **C1：** <!-- 主张，以及它对应主线的哪一环。 -->
+- **C2：**
 
-## Evidence Audit
+### 5.1 C1：{{主张}}
 
-| Claim | Direct evidence | Controls / ablations | Assessment |
+<!--
+依次写清：实验要回答的问题 → 设置与对照（控制了什么，没控制什么）→ 结果（数字与出处）→ 说明了什么 → 没说明什么。
+非常规结果写在这里，用“**反直觉之处：**”等导语标出，并说明它怎样修正主线。
+关键数字在表格中时，把相关行列转写成 Markdown 小表；相关实验图插在这里，并写“读图”和证据边界。
+-->
+
+### 5.2 C2：{{主张}}
+
+### 5.N 证据索引
+
+| 主张 | 直接证据 | 对照 / 消融 | 判断 |
 |---|---|---|---|
-|  |  |  | Supported / partial / unverified |
+| C1 | §5.1；Table/Fig | | 支持 / 部分支持 / 未验证 |
 
-- **Fairness of baselines:**
-- **Gain attribution:** method / data / pretraining / compute / post-processing
-- **Cross-domain or robustness evidence:**
-- **Missing decisive experiment:**
+<!-- 表格只做索引，结论以正文为准。表后用一两句话说明收益可能来自哪些跨主张的混杂因素（数据、预训练、算力、后处理、评价设置）。最关键的缺失实验写在第 7 章。 -->
 
-## 关键与非常规结果
+## 6. 局限与失败场景
 
-- Counterintuitive result or trade-off:
-- Dominant ablation or causal evidence:
-- Failure, negative result, or applicability boundary:
-- Decision-relevant cost or data-efficiency result:
+<!-- 每条写成因果链：哪个假设或设计 → 影响哪个模块 → 在什么场景下 → 导致哪个指标失真或任务失败。回指第 4 章中引入该假设的位置，不重复解释机制。 -->
 
-## Independent Assessment
+## 7. 我的判断
 
-- **Problem value:**
-- **Novelty:** new observation / mechanism / integration / engineering
-- **Technical soundness:**
-- **Experimental strength:**
-- **Practicality:**
-- **Likely failure modes:**
+<!--
+用连贯的段落分别评价：问题价值、新颖性（新观察 / 新机制 / 组合 / 工程）、技术正确性、实验充分性（回指第 5 章，不重复细节）、工程性价比、可迁移性。
+给出最可能失败的场景、最关键的缺失实验（全文只在这里写一次）和最值得做的下一步实验。
+-->
 
-## Connections
+## 8. 与已有工作的联系
 
-- Closest prior mechanism:
-- Reusable idea for other tasks:
-- Relation to existing knowledge:
-
-## Open Questions
-
-1.
-2.
-3.
-
-## Takeaway
-
-保留一条可供以后复用、且能被实验验证或推翻的认知。
+<!-- 机制层面的继承与对照：继承了谁的什么，与谁的关键差别是什么；链接已有笔记。 -->

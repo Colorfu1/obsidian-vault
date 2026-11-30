@@ -1,8 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+usage() {
+  cat >&2 <<'EOF'
+Usage: extract_pdf_text.sh [--layout] <paper.pdf> [output.txt]
+
+  default    Reading order. Safe for two-column papers.
+  --layout   Keep the physical layout. Better for tables on single-column pages,
+             but it interleaves the left and right columns of two-column papers.
+EOF
+}
+
+layout=0
+if [[ ${1:-} == "--layout" ]]; then
+  layout=1
+  shift
+fi
+
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-  echo "Usage: $0 <paper.pdf> [output.txt]" >&2
+  usage
   exit 2
 fi
 
@@ -22,7 +38,11 @@ fi
 temp_txt=$(mktemp)
 trap 'rm -f "$temp_txt"' EXIT
 
-pdftotext -layout "$input_pdf" "$temp_txt"
+if [[ $layout -eq 1 ]]; then
+  pdftotext -layout "$input_pdf" "$temp_txt"
+else
+  pdftotext "$input_pdf" "$temp_txt"
+fi
 
 awk '
   BEGIN { page = 1; pending_page = 0; print "[Page 1]" }
