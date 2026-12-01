@@ -4,7 +4,7 @@ type: paper_note
 topic: world_action_model
 status: mature
 importance: high
-updated: 2026-07-23
+updated: 2026-12-01
 tags:
   - dreamzero
   - world-action-model
@@ -1151,3 +1151,4 @@ DreamZero 的真正价值不在于简单地“给 VLA 增加一个视频预测�
 - [[Robot/WAM/LightWAM_论文总结|Light-WAM]]：同样把 future-video prediction 作为训练期 WAM supervision，但用轻量 LoRA/WAM adapters 与 StateFusionActionExpert 在推理时直接解码动作。
 - [[Robot/WAM/ZeroWAM_论文总结|Zero-WAM]]：将 human video 作为部署时 task specification，并用 HumanGen 与 IFP 处理未见任务的 cross-task generalization。
 - [[Robot/WAM/WM-DAgger_论文阅读笔记|WM-DAgger]]：同样使用 action-conditioned world model，但主要把生成结果转成 OOD recovery supervision，而不是将 video-action model 直接作为部署策略。
+- [[Robot/WAM/OpenWAM_论文阅读笔记|OpenWAM]]：把单系统（DreamZero 式）、双系统和三系统 WAM 放在同一训练器下受控比较；其推理调度实验把 DreamZero 作为“推理时先规划再 IDM”的对照，结论是同步去噪最好、强加先后顺序无收益。
