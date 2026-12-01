@@ -109,6 +109,11 @@ Use this index for robotics foundation models, Vision-Language-Action models, Ph
   - Importance: high
   - Notes: Start here for adding an action-grounded latent world model to a VLA. The π0.5+WM auxiliary-loss baseline already gives +9.13 on RoboTwin while inference-time future conditioning adds only ~2 points; includes code-verified gradient flow (undisclosed detach), resampler structure, and the full Q&A from our close reading.
 
+- [[Robot/WAM/OpenWAM_论文阅读笔记|OpenWAM 论文阅读笔记]]
+  - Topic: OpenWAM (arXiv 2609.07398, not the Stanford OpenWAM 2610.07922), OpenWAM-Infra C(E,S,M), composable world-action model, joint self-attention, visibility attention mask, joint flow matching, independent (t_v,t_a) noise plane, synchronized vs asynchronous denoising schedules, video-decode skip, DiT velocity cache, S-VAE, 80-D unified action space, OpenWAM-Study findings, OpenWAM-α (Wan2.2-TI2V-5B + 1B ActionDiT), egocentric + robot co-training, RoboTwin 2.0, LIBERO-Plus.
+  - Importance: high
+  - Notes: Start here for which video-generative WAM design choices have controlled evidence. Action-sees-future-video at training time is a robust ~5-point effect, but sync-vs-async denoising differences sit within single-run noise, and the deployed control path does not decode video. WAMs fit better in distribution while VLAs generalize better OOD (α trails top VLAs on LIBERO-Plus, C2R Randomized, RoboDojo Open). Includes code-verified 80-D/dexterous-slot details and the full close-reading Q&A.
+
 ## Physical Intelligence PI Series
 
 - [[Pi_0机器人文章分析|pi0 机器人文章分析]]
