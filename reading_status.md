@@ -1,6 +1,6 @@
 # Reading Status
 
-Updated: 2026-12-01
+Updated: 2026-12-03
 
 ## Finished
 
@@ -78,6 +78,8 @@ Updated: 2026-12-01
   - [[Robot/WAM/WAVE-0_论文阅读笔记|WAVE-0 论文阅读笔记]]
 - OpenWAM
   - [[Robot/WAM/OpenWAM_论文阅读笔记|OpenWAM 论文阅读笔记]]
+- PEAR
+  - [[Robot/VLA/PEAR_论文阅读笔记|PEAR 论文阅读笔记]]
 - VQ-VAE
   - [[VQVAE_综述|VQ-VAE 综述]]
 - PPO

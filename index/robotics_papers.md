@@ -189,6 +189,11 @@ Use this index for robotics foundation models, Vision-Language-Action models, Ph
   - Importance: high
   - Notes: Use for deployment-oriented VLA systems that connect embodied/spatial reasoning, action tokenization, continuous control, depth reasoning, and open robot data/recipe reproducibility.
 
+- [[Robot/VLA/PEAR_论文阅读笔记|PEAR 论文阅读笔记]]
+  - Topic: PEAR (arXiv 2611.18562, MIT HAN Lab), robot-use agent (RUA), robot-use RL (RURL), Qwen3.8-27B, simulation-only RL with a 0/1 episode reward, GRPO group advantage, DAPO group filter, score centering for asynchronous rollout, three-stage curriculum (LIBERO then RoboDojo), end-effector pose JSON protocol, LMCache / FSDP + sequence parallelism / gradient checkpointing, MTP speculative decoding, LIBERO-Plus/Pro vs π0.5, zero-shot real dual-arm YAM, full RoboDojo 5.50%.
+  - Importance: high
+  - Notes: Start here for training an open reasoning model to operate robots directly without a harness or demonstrations. LIBERO 1.6% → 74.4% and real-robot 18/30 are real, but the transfer evidence is narrow: full RoboDojo is only 5.50% (68.5% of episodes exhaust the 256k context), the real-robot tasks are the two trained families, and success is tied to long thinking and detailed prompts. Includes a 16-question close-reading Q&A (GRPO baseline, score centering derivation, 50k GPU-hour accounting, MTP, repo-only PEAR-Fast) and notes the Neso follow-up (arXiv 2612.02557).
+
 ## Robot Memory Models
 
 - [[MEM 文章分析|MEM 文章分析]]
